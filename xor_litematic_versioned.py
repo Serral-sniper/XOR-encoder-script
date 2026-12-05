@@ -353,7 +353,8 @@ def find_file(filename, dirs, refresh=False):
             p = os.path.join(d, name)
             if os.path.isfile(p):
                 return p
-    return fetch_repo_file(filename, refresh)
+    return (fetch_repo_file(filename, refresh)
+            or fetch_repo_file(filename.replace(" ", "_"), refresh))
 
 
 def read_encoder(path, bits):
@@ -672,8 +673,9 @@ def main():
     enc_path = find_file(enc_name, dirs, a.refresh)
     map_path = find_file(map_name, dirs, a.refresh)
     if not enc_path or not map_path:
-        sys.exit("Fichiers introuvables pour %d bits (%s / %s) : ni dans %s, ni sur le dépôt GitHub."
-                 % (a.bits, enc_name, map_name, ", ".join(dirs)))
+        sys.exit("Fichiers introuvables pour %d bits (%s / %s) : ni dans %s, ni sur le dépôt GitHub (%s).\n"
+                 "Vérifie que les CSV sont bien à la racine du dépôt (branche main) ou place-les à côté du script."
+                 % (a.bits, enc_name, map_name, ", ".join(dirs), REPO_RAW))
 
     encoder = read_encoder(enc_path, a.bits)
     mapping = read_mapping(map_path)
