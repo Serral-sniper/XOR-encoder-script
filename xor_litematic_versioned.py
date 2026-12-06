@@ -39,8 +39,12 @@ import math
 import os
 import struct
 import sys
+import re
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from fractions import Fraction
+from xml.sax.saxutils import escape as xml_escape
 from urllib.parse import quote
 
 # ---------------------------- Réglages ------------------------------------------------
@@ -374,18 +378,172 @@ def read_encoder(path, bits):
     return rows
 
 
-def read_mapping(path):
-    """-> liste de (item_label, [chest_index, ...]) dans l'ordre du fichier."""
+def mapping_from_rows(rows):
+    """rows (en-tête compris) -> liste de (item_label, [chest_index, ...])."""
     out = []
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rd = csv.reader(f)
-        next(rd)  # en-tête
-        for r in rd:
-            if not r or not r[0].strip():
-                continue
-            chests = [int(x) for x in r[1:] if x.strip() != ""]
-            out.append((r[0].strip(), chests))
+    for r in rows[1:]:
+        if not r or not str(r[0]).strip():
+            continue
+        chests = [int(x) for x in r[1:] if str(x).strip() != ""]
+        out.append((str(r[0]).strip(), chests))
     return out
+
+
+def read_mapping(path):
+    """-> liste de (item_label, [chest_index, ...]) dans l'ordre du fichier CSV."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return mapping_from_rows(list(csv.reader(f)))
+
+
+# --------------------------------------------------------------------------------------
+# Classeur Excel (.xlsx) du Mapping avec menu déroulant des IDs d'items
+# (écriture/lecture minimales en bibliothèque standard : un .xlsx est un zip de XML)
+# --------------------------------------------------------------------------------------
+_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_RNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _col_letters(n):
+    out = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
+def _sheet_xml(rows, widths, validation=""):
+    out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+           '<worksheet xmlns="%s"><sheetViews><sheetView workbookViewId="0">'
+           '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+           '</sheetView></sheetViews><cols>' % _NS]
+    for i, w in enumerate(widths, 1):
+        out.append('<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w))
+    out.append("</cols><sheetData>")
+    for ri, row in enumerate(rows, 1):
+        cells = []
+        for ci, v in enumerate(row, 1):
+            if v is None or v == "":
+                continue
+            ref, st = "%s%d" % (_col_letters(ci), ri), ' s="1"' if ri == 1 else ""
+            if isinstance(v, int):
+                cells.append('<c r="%s"%s><v>%d</v></c>' % (ref, st, v))
+            else:
+                cells.append('<c r="%s"%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>'
+                             % (ref, st, xml_escape(str(v))))
+        out.append('<row r="%d">%s</row>' % (ri, "".join(cells)))
+    out.append("</sheetData>%s</worksheet>" % validation)
+    return "".join(out)
+
+
+def write_mapping_xlsx(path, mapping_rows, item_ids, version):
+    """Feuille 'Mapping' = le CSV tel quel (colonne A : menu déroulant des IDs d'items),
+    feuille 'Items' = liste des IDs de la version. Enregistrer la feuille 'Mapping' en CSV
+    redonne exactement le format du dépôt."""
+    typed = []
+    for r in mapping_rows:
+        typed.append([int(c) if re.fullmatch(r"-?\d+", c.strip() or "x") else c for c in r])
+    n_items = len(item_ids)
+    validation = (
+        '<dataValidations count="1"><dataValidation type="list" errorStyle="warning" allowBlank="1" '
+        'showInputMessage="1" showErrorMessage="1" errorTitle="ID absent de la liste" '
+        'error="Cet ID n\'est pas dans la liste Minecraft %s. Le garder quand même ?" '
+        'promptTitle="Item" prompt="Choisis un ID d\'item dans la liste (ou tape pour filtrer)." '
+        'sqref="A2:A%d"><formula1>Items!$A$2:$A$%d</formula1></dataValidation></dataValidations>'
+        % (xml_escape(version), max(2, len(typed)), n_items + 1))
+    width1 = [34] + [10] * (max(len(r) for r in typed) - 1)
+    items_rows = [["item_id", "stack"]] + [[i, sz] for i, sz in item_ids]
+    items_rows[0] += ["", "Minecraft Java %s" % version]
+    items_rows[1] += ["", "Feuille 'Mapping', colonne A : remplace chaque code par un ID de cette liste."]
+    items_rows[2] += ["", "Puis relance le script (il lit ce .xlsx en priorité) ou exporte 'Mapping' en CSV."]
+    parts = {
+        "[Content_Types].xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            '</Types>',
+        "_rels/.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="%s/officeDocument" Target="xl/workbook.xml"/></Relationships>' % _RNS,
+        "xl/workbook.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="%s" xmlns:r="%s"><sheets>'
+            '<sheet name="Mapping" sheetId="1" r:id="rId1"/><sheet name="Items" sheetId="2" r:id="rId2"/>'
+            '</sheets></workbook>' % (_NS, _RNS),
+        "xl/_rels/workbook.xml.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="%s/worksheet" Target="worksheets/sheet2.xml"/>'
+            '<Relationship Id="rId3" Type="%s/styles" Target="styles.xml"/></Relationships>' % (_RNS, _RNS, _RNS),
+        "xl/styles.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="%s"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '</styleSheet>' % _NS,
+        "xl/worksheets/sheet1.xml": _sheet_xml(typed, width1, validation),
+        "xl/worksheets/sheet2.xml": _sheet_xml(items_rows, [34, 8, 3, 90]),
+    }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+
+
+def read_xlsx_first_sheet(path):
+    """Première feuille d'un .xlsx -> liste de lignes (listes de str). Gère les chaînes partagées
+    (cas d'un fichier réenregistré par Excel / LibreOffice / Google Sheets)."""
+    q = lambda tag: "{%s}%s" % (_NS, tag)
+    with zipfile.ZipFile(path) as z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(q("si")):
+                shared.append("".join(t.text or "" for t in si.iter(q("t"))))
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rid = wb.find(q("sheets")).find(q("sheet")).get("{%s}id" % _RNS)
+        target = next(r.get("Target") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+                      if r.get("Id") == rid).lstrip("/")
+        sheet = ET.fromstring(z.read(target if target.startswith("xl/") else "xl/" + target))
+    rows = []
+    for row in sheet.iter(q("row")):
+        cells = {}
+        for c in row.findall(q("c")):
+            letters = re.match(r"[A-Z]+", c.get("r")).group()
+            col = 0
+            for ch in letters:
+                col = col * 26 + ord(ch) - 64
+            t, v = c.get("t"), c.find(q("v"))
+            if t == "s":
+                val = shared[int(v.text)] if v is not None and v.text else ""
+            elif t == "inlineStr":
+                val = "".join(x.text or "" for x in c.iter(q("t")))
+            else:
+                val = v.text if v is not None and v.text else ""
+                if t in (None, "n") and val:
+                    try:
+                        f = float(val)
+                        val = str(int(f)) if f.is_integer() else val
+                    except ValueError:
+                        pass
+            cells[col] = val
+        if cells:
+            rows.append([cells.get(i, "") for i in range(1, max(cells) + 1)])
+    return rows
+
+
+def find_local(names, dirs):
+    for name in names:
+        for d in dirs:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+    return None
 
 
 def normalize_item(label, state):
@@ -657,6 +815,10 @@ def main():
                     help="version Minecraft Java, ex. 1.21.4 (défaut %s)" % MINECRAFT_VERSION)
     ap.add_argument("--refresh", action="store_true",
                     help="re-télécharge CSV et listes d'items depuis le dépôt (ignore le cache)")
+    ap.add_argument("--xlsx", action="store_true",
+                    help="crée « <bits> bit XOR - Mapping.xlsx » (menu déroulant des IDs d'items) à partir du "
+                         "CSV, s'il n'existe pas déjà. Fait automatiquement quand le CSV est téléchargé "
+                         "ou avec --refresh")
     a = ap.parse_args()
     if not 1 <= a.signal <= 15:
         ap.error("--signal doit être entre 1 et 15")
@@ -670,27 +832,65 @@ def main():
     dirs = [os.getcwd(), here]
     enc_name = "%d bit XOR - Encoder.csv" % a.bits
     map_name = "%d bit XOR - Mapping.csv" % a.bits
+    xlsx_name = "%d bit XOR - Mapping.xlsx" % a.bits
+    xlsx_local = find_local([xlsx_name, xlsx_name.replace(" ", "_")], dirs)
+
     enc_path = find_file(enc_name, dirs, a.refresh)
-    map_path = find_file(map_name, dirs, a.refresh)
-    if not enc_path or not map_path:
+    map_path = None if xlsx_local else find_file(map_name, dirs, a.refresh)
+    if not enc_path or not (xlsx_local or map_path):
         sys.exit("Fichiers introuvables pour %d bits (%s / %s) : ni dans %s, ni sur le dépôt GitHub (%s).\n"
                  "Vérifie que les CSV sont bien à la racine du dépôt (branche main) ou place-les à côté du script."
                  % (a.bits, enc_name, map_name, ", ".join(dirs), REPO_RAW))
 
     encoder = read_encoder(enc_path, a.bits)
-    mapping = read_mapping(map_path)
+    if xlsx_local:
+        mapping = mapping_from_rows(read_xlsx_first_sheet(xlsx_local))
+        map_label = os.path.basename(xlsx_local)
+        if a.refresh or a.xlsx:
+            print("  %s existe déjà : conservé tel quel (supprime-le pour le régénérer)." % map_label)
+    else:
+        mapping = read_mapping(map_path)
+        map_label = os.path.basename(map_path)
     print("%d bits : %d coffres (%s), %d items (%s)"
-          % (a.bits, len(encoder), os.path.basename(enc_path), len(mapping), os.path.basename(map_path)))
+          % (a.bits, len(encoder), os.path.basename(enc_path), len(mapping), map_label))
+
+    loaded = {}
+
+    def load_items():
+        if "v" not in loaded:
+            try:
+                loaded["v"] = get_item_stacks(MINECRAFT_VERSION, dirs, a.refresh)
+            except (RuntimeError, ValueError, KeyError) as exc:
+                sys.exit("Erreur de récupération des items : %s" % exc)
+            print("Minecraft Java %s : %d items connus" % (MINECRAFT_VERSION, len(loaded["v"][0])))
+        return loaded["v"]
+
+    xlsx_created = None
+    if not xlsx_local and (a.xlsx or a.refresh or map_path.startswith(CACHE_DIR)):
+        stacks, _ = load_items()
+        ids = sorted((n[len("minecraft:"):] if n.startswith("minecraft:") else n, sz) for n, sz in stacks.items())
+        with open(map_path, newline="", encoding="utf-8-sig") as f:
+            csv_rows = list(csv.reader(f))
+        xlsx_created = os.path.join(os.getcwd(), xlsx_name)
+        write_mapping_xlsx(xlsx_created, csv_rows, ids, MINECRAFT_VERSION)
+        print("  Créé : %s" % xlsx_created)
+        print("  -> ouvre-le (Excel, LibreOffice, Google Sheets), choisis un ID d'item dans le menu déroulant "
+              "de la colonne A pour chaque code,")
+        print("     enregistre en .xlsx puis relance cette commande : il sera lu en priorité.")
+
+    seen = {}
+    for label, _ in mapping:
+        if not label.lstrip("-").isdigit():
+            seen[label.lower()] = seen.get(label.lower(), 0) + 1
+    dups = sorted(k for k, n in seen.items() if n > 1)
+    if dups:
+        print("  ! item(s) choisi(s) plusieurs fois : %s%s" % (", ".join(dups[:8]), " ..." if len(dups) > 8 else ""))
 
     # Les tailles de stack ne sont chargées que si le Mapping contient de vrais items ;
     # tant que ce sont des nombres (placeholders = pierre, stack 64), aucune donnée n'est requise.
     item_stacks, data_version = {PLACEHOLDER_ITEM: 64}, None
     if any(not label.lstrip("-").isdigit() for label, _ in mapping):
-        try:
-            item_stacks, data_version = get_item_stacks(MINECRAFT_VERSION, dirs, a.refresh)
-        except (RuntimeError, ValueError, KeyError) as exc:
-            sys.exit("Erreur de récupération des items : %s" % exc)
-        print("Minecraft Java %s : %d items connus" % (MINECRAFT_VERSION, len(item_stacks)))
+        item_stacks, data_version = load_items()
 
     if data_version is None:
         try:
@@ -732,7 +932,10 @@ def main():
                   % (c, real, SIGNAL, n_ns))
     if st["placeholders"]:
         print("  ! %d entrées item_id sont encore des nombres : remplacées par %s (stack 64). "
-              "Remplace-les par de vrais IDs puis relance." % (st["placeholders"], PLACEHOLDER_ITEM))
+              "Remplace-les par de vrais IDs%s puis relance."
+              % (st["placeholders"], PLACEHOLDER_ITEM,
+                 " (menu déroulant du fichier %s)" % os.path.basename(xlsx_created or xlsx_local)
+                 if (xlsx_created or xlsx_local) else ""))
 
 
 if __name__ == "__main__":

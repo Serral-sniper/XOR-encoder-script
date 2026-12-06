@@ -9,6 +9,20 @@ python xor_litematic_versioned.py <bits> [--version 1.21.4] [--signal 2] [--refr
 
 Sortie : `<bits>_bit_XOR.litematic` (observers + double coffres configurés, comparateur = 2).
 
+### Choisir les items avec un menu déroulant (.xlsx)
+
+Quand les CSV sont téléchargés (premier lancement, ou `--refresh`), le script crée dans ton dossier courant
+`<bits> bit XOR - Mapping.xlsx` (aussi possible à la demande avec `--xlsx`) :
+
+- feuille **Mapping** : le CSV tel quel ; dans la colonne A, chaque code a un **menu déroulant** pour choisir
+  l'ID d'item (tu peux aussi taper pour filtrer) ;
+- feuille **Items** : la liste des IDs de la version choisie avec `--version` (stack 64 / 16 / 1).
+
+Enregistre en `.xlsx` puis relance le script : s'il trouve ce fichier, il le lit **à la place du CSV**.
+Les codes pas encore remplacés restent des placeholders, et un item choisi deux fois est signalé.
+Un `.xlsx` existant n'est jamais écrasé ; supprime-le pour le régénérer. Pour mettre le mapping rempli dans
+le dépôt, exporte la feuille *Mapping* en CSV (même format que l'original).
+
 ### Installation : deux façons, au choix
 
 **1. Un seul fichier** — télécharge uniquement `xor_litematic_versioned.py`. Au premier lancement, le script
