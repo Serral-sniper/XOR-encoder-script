@@ -40,6 +40,7 @@ import os
 import struct
 import sys
 import re
+import shutil
 import time
 import zipfile
 import xml.etree.ElementTree as ET
@@ -385,11 +386,14 @@ def read_encoder(path, bits):
 def mapping_from_rows(rows):
     """rows (en-tête compris) -> liste de (item_label, [chest_index, ...])."""
     out = []
-    for r in rows[1:]:
-        if not r or not str(r[0]).strip():
-            continue
+    for n, r in enumerate(rows[1:]):
         chests = [int(x) for x in r[1:] if str(x).strip() != ""]
-        out.append((str(r[0]).strip(), chests))
+        label = str(r[0]).strip() if r else ""
+        if not label:
+            if not chests:
+                continue
+            label = str(n)       # case vidée dans le tableur : le code redevient un placeholder
+        out.append((label, chests))
     return out
 
 
@@ -415,13 +419,15 @@ def _col_letters(n):
     return out
 
 
-def _sheet_xml(rows, widths, validation=""):
+def _sheet_xml(rows, widths, tail=""):
+    """rows : listes de cellules (str, int, ou ("f", formule)). widths : [(largeur, masquée), ...]."""
     out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
            '<worksheet xmlns="%s"><sheetViews><sheetView workbookViewId="0">'
            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
            '</sheetView></sheetViews><cols>' % _NS]
-    for i, w in enumerate(widths, 1):
-        out.append('<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w))
+    for i, (w, hidden) in enumerate(widths, 1):
+        out.append('<col min="%d" max="%d" width="%d" customWidth="1"%s/>'
+                   % (i, i, w, ' hidden="1"' if hidden else ""))
     out.append("</cols><sheetData>")
     for ri, row in enumerate(rows, 1):
         cells = []
@@ -429,36 +435,63 @@ def _sheet_xml(rows, widths, validation=""):
             if v is None or v == "":
                 continue
             ref, st = "%s%d" % (_col_letters(ci), ri), ' s="1"' if ri == 1 else ""
-            if isinstance(v, int):
+            if isinstance(v, tuple) and v[0] == "f":
+                cells.append('<c r="%s"%s><f>%s</f></c>' % (ref, st, xml_escape(v[1])))
+            elif isinstance(v, int):
                 cells.append('<c r="%s"%s><v>%d</v></c>' % (ref, st, v))
             else:
                 cells.append('<c r="%s"%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>'
                              % (ref, st, xml_escape(str(v))))
         out.append('<row r="%d">%s</row>' % (ri, "".join(cells)))
-    out.append("</sheetData>%s</worksheet>" % validation)
+    out.append("</sheetData>%s</worksheet>" % tail)
     return "".join(out)
+
+
+ITEMS_SPARE_ROWS = 100      # lignes vides en bas de la feuille Items (pour ajouter des items modés)
 
 
 def write_mapping_xlsx(path, mapping_rows, item_ids, version):
     """Feuille 'Mapping' = le CSV tel quel (colonne A : menu déroulant des IDs d'items),
     feuille 'Items' = liste des IDs de la version. Enregistrer la feuille 'Mapping' en CSV
-    redonne exactement le format du dépôt."""
+    redonne exactement le format du dépôt.
+
+    Un item déjà choisi n'est plus proposé et ne peut plus être retapé : la liste du menu déroulant
+    ('Items'!E) est recalculée par formules à partir des items encore absents de 'Mapping'!A."""
     typed = []
     for r in mapping_rows:
         typed.append([int(c) if re.fullmatch(r"-?\d+", c.strip() or "x") else c for c in r])
     n_items = len(item_ids)
-    validation = (
-        '<dataValidations count="1"><dataValidation type="list" errorStyle="warning" allowBlank="1" '
-        'showInputMessage="1" showErrorMessage="1" errorTitle="ID absent de la liste" '
-        'error="Cet ID n\'est pas dans la liste Minecraft %s. Le garder quand même ?" '
-        'promptTitle="Item" prompt="Choisis un ID d\'item dans la liste (ou tape pour filtrer)." '
-        'sqref="A2:A%d"><formula1>Items!$A$2:$A$%d</formula1></dataValidation></dataValidations>'
-        % (xml_escape(version), max(2, len(typed)), n_items + 1))
-    width1 = [34] + [10] * (max(len(r) for r in typed) - 1)
-    items_rows = [["item_id", "stack"]] + [[i, sz] for i, sz in item_ids]
-    items_rows[0] += ["", "Minecraft Java %s" % version]
-    items_rows[1] += ["", "Feuille 'Mapping', colonne A : remplace chaque code par un ID de cette liste."]
-    items_rows[2] += ["", "Puis relance le script (il lit ce .xlsx en priorité) ou exporte 'Mapping' en CSV."]
+    last_map = max(2, len(typed))                       # dernière ligne de 'Mapping'
+    last_item = n_items + 1 + ITEMS_SPARE_ROWS          # dernière ligne de 'Items' (spare compris)
+    map_rng = "Mapping!$A$2:$A$%d" % last_map
+
+    tail = (
+        '<conditionalFormatting sqref="A2:A%d"><cfRule type="expression" dxfId="0" priority="1">'
+        '<formula>AND(NOT(ISNUMBER(A2)),A2&lt;&gt;"",COUNTIF($A$2:$A$%d,A2)&gt;1)</formula></cfRule>'
+        '</conditionalFormatting>'
+        '<dataValidations count="1"><dataValidation type="list" errorStyle="stop" allowBlank="1" '
+        'showInputMessage="1" showErrorMessage="1" errorTitle="Item indisponible" '
+        'error="Cet ID est déjà utilisé ou absent de la feuille Items (item modé : ajoute-le en bas de la '
+        'colonne A de la feuille Items)." '
+        'promptTitle="Item" prompt="Choisis un ID dans la liste : seuls les items pas encore utilisés sont proposés." '
+        'sqref="A2:A%d"><formula1>Items!$E$2:$E$%d</formula1></dataValidation></dataValidations>'
+        % (last_map, last_map, last_map, last_item))
+    width1 = [(34, False)] + [(10, False)] * (max(len(r) for r in typed) - 1)
+
+    items_rows = [["item_id", "stack", "", "calcul", "Disponibles", "", "Minecraft Java %s" % version]]
+    notes = ["Feuille 'Mapping', colonne A : remplace chaque code par un ID de la colonne E (menu déroulant).",
+             "Un item déjà choisi disparaît de la liste et ne peut plus être retapé (doublon rouge si collé).",
+             "Item modé : ajoute son ID en bas de la colonne A (sous la liste).",
+             "Puis relance le script (il lit ce .xlsx en priorité) ou exporte 'Mapping' en CSV."]
+    for r in range(2, last_item + 1):
+        idx = r - 2
+        iid, sz = item_ids[idx] if idx < n_items else ("", "")
+        row = [iid, sz, "",
+               ("f", 'IF(A%d="","",IF(COUNTIF(%s,A%d)=0,ROW()-1,""))' % (r, map_rng, r)),
+               ("f", 'IFERROR(INDEX($A$2:$A$%d,SMALL($D$2:$D$%d,ROW()-1)),"")' % (last_item, last_item)),
+               "", notes[idx] if idx < len(notes) else ""]
+        items_rows.append(row)
+
     parts = {
         "[Content_Types].xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -475,7 +508,7 @@ def write_mapping_xlsx(path, mapping_rows, item_ids, version):
         "xl/workbook.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<workbook xmlns="%s" xmlns:r="%s"><sheets>'
             '<sheet name="Mapping" sheetId="1" r:id="rId1"/><sheet name="Items" sheetId="2" r:id="rId2"/>'
-            '</sheets></workbook>' % (_NS, _RNS),
+            '</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>' % (_NS, _RNS),
         "xl/_rels/workbook.xml.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             '<Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
@@ -491,9 +524,12 @@ def write_mapping_xlsx(path, mapping_rows, item_ids, version):
             '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
             '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
             '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '<dxfs count="1"><dxf><font><color rgb="FF9C0006"/></font>'
+            '<fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf></dxfs>'
             '</styleSheet>' % _NS,
-        "xl/worksheets/sheet1.xml": _sheet_xml(typed, width1, validation),
-        "xl/worksheets/sheet2.xml": _sheet_xml(items_rows, [34, 8, 3, 90]),
+        "xl/worksheets/sheet1.xml": _sheet_xml(typed, width1, tail),
+        "xl/worksheets/sheet2.xml": _sheet_xml(items_rows, [(34, False), (8, False), (3, False), (10, True),
+                                                           (34, False), (3, False), (95, False)]),
     }
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in parts.items():
@@ -837,8 +873,8 @@ def main():
                     help="ne remplit pas les slots vides")
     ap.add_argument("--xlsx", action="store_true",
                     help="crée « <bits> bit XOR - Mapping.xlsx » (menu déroulant des IDs d'items) à partir du "
-                         "CSV, s'il n'existe pas déjà. Fait automatiquement quand le CSV est téléchargé "
-                         "ou avec --refresh")
+                         "CSV. Fait automatiquement quand le CSV est téléchargé ou avec --refresh. S'il "
+                         "existe déjà, il est reconstruit en gardant tes choix (sauvegarde créée)")
     a = ap.parse_args()
     if not 1 <= a.signal <= 15:
         ap.error("--signal doit être entre 1 et 15")
@@ -869,8 +905,6 @@ def main():
     if xlsx_local:
         mapping = mapping_from_rows(read_xlsx_first_sheet(xlsx_local))
         map_label = os.path.basename(xlsx_local)
-        if a.refresh or a.xlsx:
-            print("  %s existe déjà : conservé tel quel (supprime-le pour le régénérer)." % map_label)
     else:
         mapping = read_mapping(map_path)
         map_label = os.path.basename(map_path)
@@ -887,6 +921,19 @@ def main():
                 sys.exit("Erreur de récupération des items : %s" % exc)
             print("Minecraft Java %s : %d items connus" % (MINECRAFT_VERSION, len(loaded["v"][0])))
         return loaded["v"]
+
+    if xlsx_local and a.xlsx:
+        stacks, _ = load_items()
+        ids = sorted((n[len("minecraft:"):] if n.startswith("minecraft:") else n, sz)
+                     for n, sz in stacks.items())
+        old_rows = read_xlsx_first_sheet(xlsx_local)
+        backup = xlsx_local[:-5] + " (sauvegarde).xlsx"
+        shutil.copyfile(xlsx_local, backup)
+        write_mapping_xlsx(xlsx_local, old_rows, ids, MINECRAFT_VERSION)
+        print("  %s reconstruit (liste d'items %s, choix conservés) ; ancienne version : %s"
+              % (map_label, MINECRAFT_VERSION, os.path.basename(backup)))
+    elif xlsx_local and a.refresh:
+        print("  %s existe déjà : conservé tel quel (--xlsx le reconstruit en gardant tes choix)." % map_label)
 
     xlsx_created = None
     if not xlsx_local and (a.xlsx or a.refresh or map_path.startswith(CACHE_DIR)):
