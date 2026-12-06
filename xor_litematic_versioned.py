@@ -57,13 +57,18 @@ EXTRA_STACK_SIZES = {}               # ex. {"minecraft:ender_pearl": 16}
 
 CHEST_SLOTS = 54                     # double coffre
 CONTAINER_MAX_STACK = 64
-PLACEHOLDER_ITEM = "minecraft:stone"  # utilisé tant que item_id contient des nombres
+# --- Item poubelle (réglages modifiables ici, ou avec --junk / --junk-name / --no-junk) -----------
+JUNK_ITEM = "minecraft:stone"      # complète les slots vides ET remplace les codes pas encore choisis
+PLACEHOLDER_ITEM = JUNK_ITEM
 
 # Dépôt GitHub qui contient les CSV et items/<version>.json (utilisés si absents en local).
 REPO_RAW = "https://raw.githubusercontent.com/Serral-sniper/XOR-encoder-script/main"
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
                          "xor-litematic")
 LEGACY_ITEMS = False                 # True si version < 1.20.5 (ancien format d'items : Count en byte)
+
+JUNK_NAME = "dummies"             # nom personnalisé de l'item poubelle ("" = pas de renommage)
+NAME_FORMAT = "json"               # format du nom d'item : legacy (<1.20.5) / json (1.20.5-1.21.4) / nbt (>=1.21.5)
 
 # Repli : données officielles communautaires PrismarineJS/minecraft-data.
 MCDATA_BASE = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/master/data"
@@ -199,7 +204,6 @@ def load_minecraft_data_version(version):
 
 
 # Item utilisé tant que la colonne item_id contient encore des nombres (placeholders).
-PLACEHOLDER_ITEM = "minecraft:stone"
 
 
 # --------------------------------------------------------------------------------------
@@ -547,10 +551,11 @@ def find_local(names, dirs):
 
 
 def normalize_item(label, state):
-    """Retourne l'id d'item Minecraft. Les nombres (placeholders) deviennent PLACEHOLDER_ITEM."""
+    """Retourne (id d'item Minecraft, est_poubelle). Les nombres (codes pas encore choisis) sont
+    des placeholders : ils deviennent l'item poubelle (None ici, remplacé par l'appelant)."""
     if label.lstrip("-").isdigit():
         state["placeholders"] += 1
-        return PLACEHOLDER_ITEM
+        return None
     label = label.lower()
     return label if ":" in label else "minecraft:" + label
 
@@ -698,38 +703,45 @@ def balance_counts(maxes, signal):
     return [1] * n, "fail"
 
 
-def fill_all_slots(items, maxes):
-    """
-    Complète jusqu'à 54 slots en répétant des items EMPILABLES (tour à tour, dans l'ordre
-    du Mapping) : le contenu du coffre reste le même jeu d'items, mais tous les slots
-    sont occupés. Retourne (items, maxes, nb_slots_ajoutes).
-    """
-    items, maxes = list(items), list(maxes)
-    n0 = len(items)
-    cand = [i for i in range(n0) if maxes[i] > 1]
-    if not cand:
-        return items, maxes, 0
-    extra = CHEST_SLOTS - n0
-    for k in range(max(0, extra)):
-        i = cand[k % len(cand)]
-        items.append(items[i])
-        maxes.append(maxes[i])
-    return items, maxes, max(0, extra)
+def fill_with_junk(items, maxes, junk, junk_max):
+    """Complète jusqu'à 54 slots avec l'item poubelle `junk` (un slot chacun) : chaque vrai item
+    garde un seul slot, tous les slots sont occupés. Retourne (items, maxes, nb_slots_ajoutes)."""
+    extra = max(0, CHEST_SLOTS - len(items))
+    return list(items) + [junk] * extra, list(maxes) + [junk_max] * extra, extra
 
 
 # --------------------------------------------------------------------------------------
 # Générateur
 # --------------------------------------------------------------------------------------
-def build_encoder(bits, encoder, mapping, item_stacks):
+def make_slot(i, item, count, custom_name=""):
+    """Un slot de coffre (0-26) au format d'items de la version Minecraft choisie.
+    `custom_name` : nom personnalisé (ex. « dummies »), "" pour aucun."""
+    slot = {"Slot": nbyte(i % 27), "id": nstr(item)}
+    text_json = json.dumps({"text": custom_name}, ensure_ascii=False)
+    if NAME_FORMAT == "legacy":                       # Minecraft < 1.20.5
+        slot["Count"] = nbyte(count)
+        if custom_name:
+            slot["tag"] = ncomp({"display": ncomp({"Name": nstr(text_json)})})
+    else:
+        slot["count"] = nint(count)
+        if custom_name:                               # 1.20.5-1.21.4 : JSON ; >= 1.21.5 : texte NBT
+            slot["components"] = ncomp({"minecraft:custom_name":
+                                        nstr(text_json if NAME_FORMAT == "json" else custom_name)})
+    return slot
+
+
+def build_encoder(bits, encoder, mapping, item_stacks, junk=JUNK_ITEM, fill=True):
     state = {"placeholders": 0, "unknown": set()}
     chest_ids = [e[0] for e in encoder]
     contents = {c: [] for c in chest_ids}            # chest -> [item_id, ...] (ordre du Mapping)
     for label, chests in mapping:
         item = normalize_item(label, state)
+        is_junk = item is None                       # code pas encore choisi -> item poubelle
+        item = junk if is_junk else item
         for c in chests:
             if c not in contents:
                 raise ValueError("Le Mapping référence le coffre %d absent de l'Encoder" % c)
-            contents[c].append(item)
+            contents[c].append((item, is_junk))
 
     reg = Region("%d_bit_XOR" % bits)
     report = []
@@ -747,12 +759,17 @@ def build_encoder(bits, encoder, mapping, item_stacks):
                 reg.set(x, 0, row, "minecraft:white_stained_glass")
 
         # --- coffre configuré au-dessus du pattern
-        items = contents[c]
+        items = [it for it, _ in contents[c]]
+        flags = [fj for _, fj in contents[c]]       # True = item poubelle (renommé)
         if len(items) > CHEST_SLOTS:
             raise ValueError("Coffre %d : %d items > %d slots" % (c, len(items), CHEST_SLOTS))
         maxes = [stack_size(it, EXTRA_STACK_SIZES, item_stacks, state) for it in items]
         n_items = len(items)
-        items, maxes, added = fill_all_slots(items, maxes)
+        added = 0
+        if fill:              # slots vides -> item poubelle (--no-junk pour les laisser vides)
+            items, maxes, added = fill_with_junk(items, maxes, junk,
+                                                 stack_size(junk, EXTRA_STACK_SIZES, item_stacks, state))
+            flags = flags + [True] * added
         if items:
             counts, mode = balance_counts(maxes, SIGNAL)
         else:
@@ -761,12 +778,8 @@ def build_encoder(bits, encoder, mapping, item_stacks):
         rem_ok = bool(items) and removal_ok(counts, maxes, SIGNAL)
         report.append((c, n_items, len(items), added, mode, real, rem_ok, maxes.count(1)))
 
-        if LEGACY_ITEMS:   # Minecraft < 1.20.5
-            slots = [{"Slot": nbyte(i % 27), "id": nstr(it), "Count": nbyte(cnt)}
-                     for i, (it, cnt) in enumerate(zip(items, counts))]
-        else:
-            slots = [{"Slot": nbyte(i % 27), "id": nstr(it), "count": nint(cnt)}
-                     for i, (it, cnt) in enumerate(zip(items, counts))]
+        slots = [make_slot(i, it, cnt, JUNK_NAME if flags[i] else "")
+                 for i, (it, cnt) in enumerate(zip(items, counts))]
         # Chaque moitié a ses slots 0-26 : les 27 premiers vont à droite, les 27 suivants à gauche.
         halves = {"right": slots[:27], "left": slots[27:]}
         for typ, dx in (("left", left_dx), ("right", right_dx)):
@@ -805,7 +818,7 @@ def verify_double_chests(region):
 
 # --------------------------------------------------------------------------------------
 def main():
-    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS
+    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS, JUNK_NAME, NAME_FORMAT
     ap = argparse.ArgumentParser(
         description="Génère le litematic complet (observers + coffres) de l'encodeur XOR.")
     ap.add_argument("bits", type=int, help="nombre de bits (8, 9, 10, 11, 12 ...)")
@@ -815,6 +828,13 @@ def main():
                     help="version Minecraft Java, ex. 1.21.4 (défaut %s)" % MINECRAFT_VERSION)
     ap.add_argument("--refresh", action="store_true",
                     help="re-télécharge CSV et listes d'items depuis le dépôt (ignore le cache)")
+    ap.add_argument("--junk", default=JUNK_ITEM,
+                    help="item poubelle : complète les slots vides et remplace les codes pas encore choisis "
+                         "(défaut %s)" % JUNK_ITEM)
+    ap.add_argument("--junk-name", default=JUNK_NAME,
+                    help="nom personnalisé donné à l'item poubelle (défaut « %s », \"\" = pas de renommage)" % JUNK_NAME)
+    ap.add_argument("--no-junk", action="store_true",
+                    help="ne remplit pas les slots vides")
     ap.add_argument("--xlsx", action="store_true",
                     help="crée « <bits> bit XOR - Mapping.xlsx » (menu déroulant des IDs d'items) à partir du "
                          "CSV, s'il n'existe pas déjà. Fait automatiquement quand le CSV est téléchargé "
@@ -825,8 +845,11 @@ def main():
     SIGNAL, MINECRAFT_VERSION = a.signal, a.version
     try:
         LEGACY_ITEMS = tuple(int(x) for x in a.version.split(".")) < (1, 20, 5)
+        NAME_FORMAT = ("legacy" if LEGACY_ITEMS else
+                       "json" if tuple(int(x) for x in a.version.split(".")) < (1, 21, 5) else "nbt")
     except ValueError:
-        LEGACY_ITEMS = False
+        LEGACY_ITEMS, NAME_FORMAT = False, "nbt"
+    JUNK_NAME = a.junk_name
 
     here = os.path.dirname(os.path.abspath(__file__))
     dirs = [os.getcwd(), here]
@@ -888,8 +911,10 @@ def main():
 
     # Les tailles de stack ne sont chargées que si le Mapping contient de vrais items ;
     # tant que ce sont des nombres (placeholders = pierre, stack 64), aucune donnée n'est requise.
-    item_stacks, data_version = {PLACEHOLDER_ITEM: 64}, None
-    if any(not label.lstrip("-").isdigit() for label, _ in mapping):
+    junk = a.junk.strip().lower()
+    junk = junk if ":" in junk else "minecraft:" + junk
+    item_stacks, data_version = {JUNK_ITEM: 64}, None
+    if junk != JUNK_ITEM or any(not label.lstrip("-").isdigit() for label, _ in mapping):
         item_stacks, data_version = load_items()
 
     if data_version is None:
@@ -901,7 +926,19 @@ def main():
         data_version = DEFAULT_DATA_VERSION
         print("  ! DataVersion de %s inconnue : valeur de secours %d utilisée." % (MINECRAFT_VERSION, data_version))
 
-    reg, report, st = build_encoder(a.bits, encoder, mapping, item_stacks)
+    # Le format des items (Count/count, nom personnalisé) doit correspondre à la DataVersion ÉCRITE
+    # dans le fichier (utile si la DataVersion de secours est utilisée).
+    LEGACY_ITEMS = data_version < 3837                     # 1.20.5 = 3837
+    NAME_FORMAT = "legacy" if LEGACY_ITEMS else "json" if data_version < 4325 else "nbt"   # 1.21.5 = 4325
+    if not a.junk_name:
+        clash = sorted({"minecraft:" + l.lower() if ":" not in l else l.lower()
+                        for l, _ in mapping if not l.lstrip("-").isdigit()} & {junk})
+        if clash:
+            print("  ! ATTENTION : %s est à la fois un vrai item du mapping et l'item poubelle SANS nom : "
+                  "impossible de les distinguer dans les coffres (il serait présent dans tous les coffres).\n"
+                  "    -> garde un nom pour l'item poubelle (--junk-name dummies) ou choisis un autre --junk."
+                  % clash[0])
+    reg, report, st = build_encoder(a.bits, encoder, mapping, item_stacks, junk, not a.no_junk)
     if st["unknown"]:
         sys.exit("Impossible de garantir le signal : tailles de stack inconnues pour %s. "
                  "Ajoute-les dans EXTRA_STACK_SIZES (1, 16 ou 64) en haut du script, puis relance."
@@ -917,11 +954,15 @@ def main():
     print("[XOR encoder] %s  (%d x %d x %d)" % (path, sx, sy, sz))
 
     full = sum(1 for r in report if r[2] == CHEST_SLOTS)
+    if a.no_junk:
+        print("  un slot par item et par coffre, slots restants vides (--no-junk)")
+    else:
+        print("  un slot par item et par coffre, slots restants remplis avec %s%s : %d/%d coffres à 54 slots"
+              % (junk, " renommé « %s »" % JUNK_NAME if JUNK_NAME else "", full, len(report)))
     strict = sum(1 for r in report if r[4] == "strict")
-    print("  coffres avec les 54 slots occupés : %d/%d" % (full, len(report)))
     print("  coffres signal %d ET -1 item => %d : %d/%d" % (SIGNAL, SIGNAL - 1, strict, len(report)))
     for c, n_items, n_slots, added, mode, real, rem_ok, n_ns in report:
-        if n_slots < CHEST_SLOTS:
+        if not a.no_junk and n_slots < CHEST_SLOTS:
             print("  ! coffre %d : %d/%d slots occupés (%d items, %d non empilables)"
                   % (c, n_slots, CHEST_SLOTS, n_items, n_ns))
         if mode == "relaxed":
@@ -931,9 +972,9 @@ def main():
             print("  ! coffre %d : signal %d au lieu de %d (%d items non empilables)"
                   % (c, real, SIGNAL, n_ns))
     if st["placeholders"]:
-        print("  ! %d entrées item_id sont encore des nombres : remplacées par %s (stack 64). "
+        print("  ! %d entrées item_id sont encore des nombres : remplacées par l'item poubelle %s. "
               "Remplace-les par de vrais IDs%s puis relance."
-              % (st["placeholders"], PLACEHOLDER_ITEM,
+              % (st["placeholders"], junk,
                  " (menu déroulant du fichier %s)" % os.path.basename(xlsx_created or xlsx_local)
                  if (xlsx_created or xlsx_local) else ""))
 
