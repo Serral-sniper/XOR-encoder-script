@@ -4,10 +4,41 @@ Tools to get XOR mapping for XOR encoder.
 ## Générer le litematic
 
 ```
-python xor_litematic_versioned.py <bits> [--version 1.21.4] [--signal 2] [--refresh]
+python xor_litematic_versioned.py <bits> [--patterns default|no-adjacent] [--version 1.21.4] [--signal 2] [--refresh]
 ```
 
 Sortie : `<bits>_bit_XOR.litematic` (observers + double coffres configurés, comparateur = 2).
+
+### Jeu de patterns (`--patterns`)
+
+| Valeur | Patterns | Fichiers | Sortie |
+|---|---|---|---|
+| `default` (défaut) | patterns d'origine | racine du dépôt (`8 bit XOR - Encoder.csv`...) | `8_bit_XOR.litematic` |
+| `no-adjacent` | deux patterns consécutifs n'ont jamais un 1 dans la même colonne | dossier `no-adjacent/` (8, 9, 10 et 11 bits) | `8_bit_XOR_no-adjacent.litematic` |
+
+```
+0011        1100
+1100   OK   1000   interdit (colonne 1 : deux 1 l'un derrière l'autre)
+```
+
+Chaque jeu a ses propres CSV et son propre classeur `.xlsx` (`<bits> bit XOR - Mapping (no-adjacent).xlsx`) :
+les deux ne se mélangent jamais. Le script vérifie l'absence de 1 superposés en mode `no-adjacent`.
+
+### Contenu des coffres
+
+Chaque item choisi occupe **un seul slot** par coffre. Les slots restants **et** les codes pas encore choisis
+dans le mapping sont remplis avec l'**item poubelle** : `minecraft:stone` renommée **« dummies »** par défaut.
+Une vraie stone choisie dans le mapping reste une stone normale (sans nom). Les quantités des items empilables
+(poubelle comprise) sont ajustées pour que le comparateur lise exactement le signal demandé (2 par défaut) et
+retombe au signal inférieur si on retire 1 item.
+
+| Option | Effet |
+|---|---|
+| `--junk cobblestone` | change l'item poubelle (défaut `stone`) |
+| `--junk-name "autre nom"` | change son nom (défaut `dummies`) ; `--junk-name ""` retire le renommage |
+| `--no-junk` | laisse les slots restants vides |
+
+Les valeurs par défaut se règlent aussi en haut du script (`JUNK_ITEM`, `JUNK_NAME`).
 
 ### Choisir les items avec un menu déroulant (.xlsx)
 
@@ -18,10 +49,16 @@ Quand les CSV sont téléchargés (premier lancement, ou `--refresh`), le script
   l'ID d'item (tu peux aussi taper pour filtrer) ;
 - feuille **Items** : la liste des IDs de la version choisie avec `--version` (stack 64 / 16 / 1).
 
+**Un item déjà choisi n'est plus proposé** et ne peut plus être retapé : la liste du menu vient de la colonne E de la
+feuille *Items*, recalculée par formules à partir des items encore absents de *Mapping*. Un doublon collé
+(le collage contourne la validation) est surligné en rouge. Pour un item modé, ajoute son ID en bas de la
+colonne A de la feuille *Items*. Une case vidée redevient un placeholder (item poubelle).
+
 Enregistre en `.xlsx` puis relance le script : s'il trouve ce fichier, il le lit **à la place du CSV**.
-Les codes pas encore remplacés restent des placeholders, et un item choisi deux fois est signalé.
-Un `.xlsx` existant n'est jamais écrasé ; supprime-le pour le régénérer. Pour mettre le mapping rempli dans
-le dépôt, exporte la feuille *Mapping* en CSV (même format que l'original).
+Un item choisi deux fois est aussi signalé par le script. Un `.xlsx` existant n'est jamais écrasé par
+`--refresh` ; `--xlsx` le **reconstruit en gardant tes choix** (une sauvegarde « (sauvegarde).xlsx » est créée),
+utile pour récupérer une nouvelle version du classeur ou changer de `--version`. Pour mettre le mapping rempli
+dans le dépôt, exporte la feuille *Mapping* en CSV (même format que l'original).
 
 ### Installation : deux façons, au choix
 

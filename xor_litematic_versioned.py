@@ -4,28 +4,30 @@
 xor_litematic.py - Génère le schéma Litematica complet d'un "XOR encoder".
 
 Usage :
-    python xor_litematic.py <bits> [--signal N] [--version X]
+    python xor_litematic.py <bits> [--patterns default|no-adjacent] [--signal N] [--version X]
 
-    <bits>   entier : 8, 9, 10, 11, 12 ...  (lit "<bits> bit XOR - Encoder.csv"
-             et "<bits> bit XOR - Mapping.csv", dans le dossier courant, puis dans
-             le dossier du script, puis téléchargés depuis GitHub avec cache)
-
+    <bits>        entier : 8, 9, 10, 11, 12 ...  (lit "<bits> bit XOR - Encoder.csv" et
+                  "<bits> bit XOR - Mapping.csv", dans le dossier courant, puis dans le dossier du
+                  script, puis téléchargés depuis GitHub avec cache)
+    --patterns    jeu de patterns d'observers :
+                    default      (défaut) patterns d'origine, fichiers à la racine du dépôt ;
+                    no-adjacent  deux patterns consécutifs n'ont jamais un 1 dans la même colonne
+                                 (0011 / 1100 : OK ; 1100 / 1000 : interdit), fichiers dans le
+                                 dossier « no-adjacent/ » (existe pour 8, 9, 10 et 11 bits).
     --signal N    force de signal visée du comparateur (défaut 2)
     --version X   version Minecraft Java, ex. 1.21.4 (défaut 1.21.4) : sert aux tailles de
                   stack (items/<version>.json) et à la DataVersion
     --refresh     re-télécharge CSV et listes d'items depuis GitHub (ignore le cache)
 
-Sortie : <bits>_bit_XOR.litematic (dans le dossier courant), avec :
+Sortie : <bits>_bit_XOR.litematic (ou <bits>_bit_XOR_no-adjacent.litematic), avec :
   * un pattern d'observers par ligne, les patterns les uns DERRIÈRE les autres (axe Z),
     bits à l'horizontale (axe X, bit de poids fort à gauche, complété par des 0 à gauche) :
         0 = white_stained_glass, 1 = observer[facing=up]
   * AU-DESSUS de chaque pattern (y = 1), son double coffre configuré, centré sur le pattern.
-  * chaque double coffre a ses 54 slots TOUS occupés : si le Mapping donne moins de 54 items
-    pour ce coffre, les items empilables sont répartis sur des slots supplémentaires
-    (même item dans plusieurs slots). Les quantités visent un comparateur = 2 et, si
-    possible, retirer UN exemplaire (n'importe lequel) fait tomber la lecture à 1. Si
-    cette règle est impossible, on garde au moins le signal 2 (répartition moins
-    équilibrée) et un avertissement est affiché.
+  * chaque item occupe un seul slot ; les slots restants (et les codes pas encore choisis) sont
+    remplis avec l'item poubelle (stone renommée « dummies » par défaut, voir --junk).
+    Les quantités visent un comparateur = 2 et, si possible, retirer UN exemplaire (n'importe
+    lequel) fait tomber la lecture à 1.
 
 Valeurs par défaut : constantes en haut du script (version, signal, hauteur des coffres,
 tailles de stack à corriger...). Aucune dépendance externe : bibliothèque standard uniquement.
@@ -58,6 +60,8 @@ EXTRA_STACK_SIZES = {}               # ex. {"minecraft:ender_pearl": 16}
 
 CHEST_SLOTS = 54                     # double coffre
 CONTAINER_MAX_STACK = 64
+PATTERN_SETS = {"default": "", "no-adjacent": "no-adjacent"}   # jeu de patterns -> sous-dossier du dépôt
+
 # --- Item poubelle (réglages modifiables ici, ou avec --junk / --junk-name / --no-junk) -----------
 JUNK_ITEM = "minecraft:stone"      # complète les slots vides ET remplace les codes pas encore choisis
 PLACEHOLDER_ITEM = JUNK_ITEM
@@ -68,6 +72,7 @@ CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.pat
                          "xor-litematic")
 LEGACY_ITEMS = False                 # True si version < 1.20.5 (ancien format d'items : Count en byte)
 
+PATTERN_TAG = ""
 JUNK_NAME = "dummies"             # nom personnalisé de l'item poubelle ("" = pas de renommage)
 NAME_FORMAT = "json"               # format du nom d'item : legacy (<1.20.5) / json (1.20.5-1.21.4) / nbt (>=1.21.5)
 
@@ -353,17 +358,20 @@ def write_litematic(path, region, author, description, data_version):
 # --------------------------------------------------------------------------------------
 # Lecture des CSV
 # --------------------------------------------------------------------------------------
-def find_file(filename, dirs, refresh=False):
+def find_file(filename, dirs, refresh=False, subdir=""):
     """Cherche le fichier en local (tel quel, puis avec espaces -> underscores, car certains
     téléchargements transforment « 8 bit XOR - Encoder.csv » en « 8_bit_XOR_-_Encoder.csv »).
+    Avec `subdir` (ex. « no-adjacent »), seul ce sous-dossier est examiné, en local comme sur le dépôt.
     Sinon le télécharge depuis le dépôt GitHub (avec cache)."""
+    search = [os.path.join(d, subdir) for d in dirs] if subdir else dirs
     for name in (filename, filename.replace(" ", "_")):
-        for d in dirs:
+        for d in search:
             p = os.path.join(d, name)
             if os.path.isfile(p):
                 return p
-    return (fetch_repo_file(filename, refresh)
-            or fetch_repo_file(filename.replace(" ", "_"), refresh))
+    rel = (subdir + "/" if subdir else "")
+    return (fetch_repo_file(rel + filename, refresh)
+            or fetch_repo_file(rel + filename.replace(" ", "_"), refresh))
 
 
 def read_encoder(path, bits):
@@ -779,7 +787,7 @@ def build_encoder(bits, encoder, mapping, item_stacks, junk=JUNK_ITEM, fill=True
                 raise ValueError("Le Mapping référence le coffre %d absent de l'Encoder" % c)
             contents[c].append((item, is_junk))
 
-    reg = Region("%d_bit_XOR" % bits)
+    reg = Region("%d_bit_XOR%s" % (bits, PATTERN_TAG))
     report = []
     # Convention vanilla (ChestBlock.getConnectedDirection) : pour facing=south,
     # left -> partenaire à l'OUEST (left est donc à l'EST), right -> partenaire à l'EST.
@@ -854,7 +862,7 @@ def verify_double_chests(region):
 
 # --------------------------------------------------------------------------------------
 def main():
-    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS, JUNK_NAME, NAME_FORMAT
+    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS, JUNK_NAME, NAME_FORMAT, PATTERN_TAG
     ap = argparse.ArgumentParser(
         description="Génère le litematic complet (observers + coffres) de l'encodeur XOR.")
     ap.add_argument("bits", type=int, help="nombre de bits (8, 9, 10, 11, 12 ...)")
@@ -871,6 +879,9 @@ def main():
                     help="nom personnalisé donné à l'item poubelle (défaut « %s », \"\" = pas de renommage)" % JUNK_NAME)
     ap.add_argument("--no-junk", action="store_true",
                     help="ne remplit pas les slots vides")
+    ap.add_argument("--patterns", choices=sorted(PATTERN_SETS), default="default",
+                    help="default : patterns d'origine ; no-adjacent : deux patterns consécutifs n'ont jamais "
+                         "un 1 dans la même colonne (fichiers du dossier no-adjacent/)")
     ap.add_argument("--xlsx", action="store_true",
                     help="crée « <bits> bit XOR - Mapping.xlsx » (menu déroulant des IDs d'items) à partir du "
                          "CSV. Fait automatiquement quand le CSV est téléchargé ou avec --refresh. S'il "
@@ -886,22 +897,36 @@ def main():
     except ValueError:
         LEGACY_ITEMS, NAME_FORMAT = False, "nbt"
     JUNK_NAME = a.junk_name
+    PATTERN_TAG = "_" + a.patterns if PATTERN_SETS[a.patterns] else ""
 
     here = os.path.dirname(os.path.abspath(__file__))
     dirs = [os.getcwd(), here]
     enc_name = "%d bit XOR - Encoder.csv" % a.bits
     map_name = "%d bit XOR - Mapping.csv" % a.bits
-    xlsx_name = "%d bit XOR - Mapping.xlsx" % a.bits
+    subdir = PATTERN_SETS[a.patterns]
+    tag = "_" + a.patterns if subdir else ""                 # suffixe des fichiers de sortie
+    xlsx_name = "%d bit XOR - Mapping%s.xlsx" % (a.bits, " (%s)" % a.patterns if subdir else "")
     xlsx_local = find_local([xlsx_name, xlsx_name.replace(" ", "_")], dirs)
 
-    enc_path = find_file(enc_name, dirs, a.refresh)
-    map_path = None if xlsx_local else find_file(map_name, dirs, a.refresh)
+    enc_path = find_file(enc_name, dirs, a.refresh, subdir)
+    map_path = None if xlsx_local else find_file(map_name, dirs, a.refresh, subdir)
     if not enc_path or not (xlsx_local or map_path):
-        sys.exit("Fichiers introuvables pour %d bits (%s / %s) : ni dans %s, ni sur le dépôt GitHub (%s).\n"
-                 "Vérifie que les CSV sont bien à la racine du dépôt (branche main) ou place-les à côté du script."
-                 % (a.bits, enc_name, map_name, ", ".join(dirs), REPO_RAW))
+        where = ", ".join(os.path.join(d, subdir) if subdir else d for d in dirs)
+        sys.exit("Fichiers introuvables pour %d bits, patterns « %s » (%s / %s) : ni dans %s, ni sur le dépôt "
+                 "GitHub (%s%s).\n%s" % (a.bits, a.patterns, enc_name, map_name, where, REPO_RAW,
+                                         "/" + subdir if subdir else "",
+                                         "Ce jeu de patterns n'existe peut-être pas pour %d bits." % a.bits
+                                         if subdir else
+                                         "Vérifie que les CSV sont bien à la racine du dépôt (branche main) "
+                                         "ou place-les à côté du script."))
 
     encoder = read_encoder(enc_path, a.bits)
+    if subdir == "no-adjacent":
+        clash = [(encoder[i][0], encoder[i + 1][0]) for i in range(len(encoder) - 1)
+                 if encoder[i][1] & encoder[i + 1][1]]
+        if clash:
+            print("  ! %d paire(s) de patterns consécutifs ont un 1 dans la même colonne (coffres %s)"
+                  % (len(clash), ", ".join("%d/%d" % c for c in clash[:5])))
     if xlsx_local:
         mapping = mapping_from_rows(read_xlsx_first_sheet(xlsx_local))
         map_label = os.path.basename(xlsx_local)
@@ -994,7 +1019,7 @@ def main():
     if orphans:
         sys.exit("Doubles coffres non fusionnés aux positions %s." % orphans[:5])
 
-    path = "%d_bit_XOR.litematic" % a.bits
+    path = "%d_bit_XOR%s.litematic" % (a.bits, tag)
     write_litematic(path, reg, "xor_litematic.py",
                     "Observers (Z) + double coffres au-dessus, comparateur = %d" % SIGNAL, data_version)
     sx, sy, sz = reg.size()
