@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Met à jour items/<version>.json : liste de tous les items de Minecraft Java avec leur taille
-de stack (1 / 16 / 64) et la DataVersion, pour chaque version.
+Updates items/<version>.json: the list of all Minecraft Java items with their stack size
+(1 / 16 / 64) and the DataVersion, for each version.
 
-    python tools/update_items.py --all              # toutes les versions de tools/sheets.json
-    python tools/update_items.py 1.21.4 26.1        # certaines versions (feuille si elle existe, sinon minecraft-data)
-    python tools/update_items.py --all --mcdata     # + toutes les versions minecraft-data >= --min
+    python tools/update_items.py --all              # every version listed in tools/sheets.json
+    python tools/update_items.py 1.21.4 26.1        # selected versions (spreadsheet if there is one, else minecraft-data)
+    python tools/update_items.py --all --mcdata     # + every minecraft-data version >= --min
 
-Le script principal sait aussi récupérer minecraft-data tout seul pour une version sans feuille ;
-il n'est donc pas nécessaire de les commiter dans items/.
+The main script can also fetch minecraft-data by itself for a version that has no spreadsheet,
+so those lists do not have to be committed to items/.
 
-Sources, par ordre de priorité :
-  1. tools/sheets.json : feuilles Google Sheets de la communauté (colonnes "Id" et "Stackability"),
-     lues via leur export CSV public ("Toute personne disposant du lien" suffit) ;
-  2. PrismarineJS/minecraft-data (items + stackSize) pour les autres versions.
-La DataVersion vient du manifeste officiel Mojang. Le résultat est déterministe (pas de date) : relancer sans nouvelle version
-ne modifie aucun fichier. Bibliothèque standard uniquement.
+Sources, in order of priority:
+  1. tools/sheets.json: the community Google Sheets (columns "Id" and "Stackability"), read through
+     their CSV export ("Anyone with the link" sharing is enough);
+  2. PrismarineJS/minecraft-data (items + stackSize) for the other versions.
+The DataVersion comes from the official Mojang manifest. The output is deterministic (no timestamp):
+running again without any new version does not change any file. Standard library only.
 """
 import argparse
 import csv
@@ -63,7 +63,7 @@ def parse_stack(text):
 
 
 def parse_sheet_csv(text):
-    """CSV d'une feuille -> {'stone': 64, ...}. Lève ValueError listant les lignes douteuses."""
+    """Sheet CSV -> {'stone': 64, ...}. Raises ValueError listing the suspicious rows."""
     rows = list(csv.reader(io.StringIO(text)))
     head = None
     for i, r in enumerate(rows):
@@ -89,7 +89,7 @@ def parse_sheet_csv(text):
             problems.append("ligne %d : id=%r stackability=%r" % (n, r[c_id], r[c_st]))
             continue
         if item in out and out[item] != size:
-            problems.append("ligne %d : %s en double avec des tailles différentes" % (n, item))
+            problems.append("row %d: %s appears twice with different sizes" % (n, item))
         out[item] = size
     if problems:
         raise ValueError("%d ligne(s) invalide(s) :\n    " % len(problems) + "\n    ".join(problems[:15]))
@@ -137,11 +137,11 @@ def vtuple(v):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("versions", nargs="*", help="versions Java (ex. 1.21.4)")
-    ap.add_argument("--all", action="store_true", help="toutes les versions qui ont une feuille")
-    ap.add_argument("--mcdata", action="store_true", help="avec --all : ajoute aussi les versions minecraft-data")
-    ap.add_argument("--min", default="1.13", help="version minimale avec --all --mcdata (défaut 1.13)")
-    ap.add_argument("--no-sheets", action="store_true", help="ignore tools/sheets.json (minecraft-data seul)")
+    ap.add_argument("versions", nargs="*", help="Java versions (e.g. 1.21.4)")
+    ap.add_argument("--all", action="store_true", help="every version that has a spreadsheet")
+    ap.add_argument("--mcdata", action="store_true", help="with --all: also add the minecraft-data versions")
+    ap.add_argument("--min", default="1.13", help="minimum version with --all --mcdata (default 1.13)")
+    ap.add_argument("--no-sheets", action="store_true", help="ignore tools/sheets.json (minecraft-data only)")
     a = ap.parse_args()
 
     paths = fetch_json(MCDATA + "/dataPaths.json")["pc"]
@@ -164,7 +164,7 @@ def main():
     try:
         manifest = {v["id"]: v["url"] for v in fetch_json(MOJANG_MANIFEST)["versions"]}
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        print("! manifeste Mojang injoignable (%s) : data_version laissée à null" % exc)
+        print("! Mojang manifest unreachable (%s): data_version left as null" % exc)
         manifest = {}
 
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -179,13 +179,13 @@ def main():
                 ref = mcdata_sizes(paths, v)
                 if ref:
                     o_s, o_r, d = compare(flat, ref)
-                    print("  %s : feuille vs minecraft-data -> %d seulement dans la feuille, %d seulement dans "
-                          "minecraft-data, %d tailles différentes" % (v, len(o_s), len(o_r), len(d)))
-                    for lbl, lst in (("feuille seule", o_s), ("mc-data seul", o_r), ("taille", d)):
+                    print("  %s: spreadsheet vs minecraft-data -> %d only in the spreadsheet, %d only in "
+                          "minecraft-data, %d different sizes" % (v, len(o_s), len(o_r), len(d)))
+                    for lbl, lst in (("sheet only", o_s), ("mc-data only", o_r), ("size", d)):
                         if lst:
                             print("      %s : %s%s" % (lbl, ", ".join(lst[:6]), " ..." if len(lst) > 6 else ""))
             except (RuntimeError, ValueError) as exc:
-                print("! %s : feuille inutilisable (%s)%s" % (v, exc, " -> fichier existant conservé"
+                print("! %s: spreadsheet unusable (%s)%s" % (v, exc, " -> existing file kept"
                       if os.path.isfile(os.path.join(OUT_DIR, v + ".json")) else ""))
                 if os.path.isfile(os.path.join(OUT_DIR, v + ".json")):
                     continue
@@ -193,7 +193,7 @@ def main():
         if flat is None:
             flat = mcdata_sizes(paths, v)
             if flat is None:
-                print("- %s : absente de minecraft-data et sans feuille, ignorée" % v)
+                print("- %s: not in minecraft-data and no spreadsheet, skipped" % v)
                 continue
         sizes = {"1": [], "16": [], "64": []}
         for n, sz in flat.items():
@@ -207,7 +207,7 @@ def main():
                 data_version = fetch_json(manifest[v]).get("world_version")
             except (HTTPError, URLError, TimeoutError, OSError):
                 pass
-        # conserve une data_version déjà connue si le réseau Mojang est indisponible
+        # keep an already known data_version if the Mojang network is unavailable
         out = os.path.join(OUT_DIR, v + ".json")
         if data_version is None and os.path.isfile(out):
             with open(out, encoding="utf-8") as f:
@@ -217,11 +217,11 @@ def main():
                "source": source, "stack_sizes": sizes}
         text = json.dumps(doc, indent=0, separators=(",", ":"), ensure_ascii=False) + "\n"
         if os.path.isfile(out) and open(out, encoding="utf-8").read() == text:
-            print("= %s : inchangé" % v)
+            print("= %s: unchanged" % v)
         else:
             with open(out, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
-            print("+ %s : %d items (%d non empilables, %d à 16), data_version=%s"
+            print("+ %s: %d items (%d non-stackable, %d stack to 16), data_version=%s"
                   % (v, sum(map(len, sizes.values())), len(sizes["1"]), len(sizes["16"]), data_version))
 
 

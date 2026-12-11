@@ -1,104 +1,129 @@
 # XOR-encoder-script
-Tools to get XOR mapping for XOR encoder.
 
-## Générer le litematic
+Generates the Litematica schematic of a **XOR encoder**: one row of observers per chest pattern, and
+above each pattern the matching double chest, already filled so that a comparator reads the right signal.
+Standard-library Python 3.8+ only, no dependency.
 
-```
-python xor_litematic_versioned.py <bits> [--patterns default|no-adjacent] [--version 1.21.4] [--signal 2] [--refresh]
-```
-
-Sortie : `<bits>_bit_XOR.litematic` (observers + double coffres configurés, comparateur = 2).
-
-### Jeu de patterns (`--patterns`)
-
-| Valeur | Patterns | Fichiers | Sortie |
-|---|---|---|---|
-| `default` (défaut) | patterns d'origine | racine du dépôt (`8 bit XOR - Encoder.csv`...) | `8_bit_XOR.litematic` |
-| `no-adjacent` | deux patterns consécutifs n'ont jamais un 1 dans la même colonne | dossier `no-adjacent/` (8, 9, 10 et 11 bits) | `8_bit_XOR_no-adjacent.litematic` |
+## Quick start
 
 ```
-0011        1100
-1100   OK   1000   interdit (colonne 1 : deux 1 l'un derrière l'autre)
+python xor_litematic_versioned.py 8 --version 1.21.8
 ```
 
-Chaque jeu a ses propres CSV et son propre classeur `.xlsx` (`<bits> bit XOR - Mapping (no-adjacent).xlsx`) :
-les deux ne se mélangent jamais. Le script vérifie l'absence de 1 superposés en mode `no-adjacent`.
+This creates a **project folder** `8 bit XOR 1.21.8` in the current directory:
 
-### Contenu des coffres
+```
+8 bit XOR 1.21.8/
+├── 8 bit XOR - Encoder.csv      chest patterns (copied from this repository)
+├── 8 bit XOR - Mapping.csv      original item codes -> chests (copied from this repository)
+├── 8 bit XOR - Mapping.xlsx     the file you edit (pick one item per code, see below)
+└── 8 bit XOR 1.21.8.litematic   the generated schematic
+```
 
-Chaque item choisi occupe **un seul slot** par coffre. Les slots restants **et** les codes pas encore choisis
-dans le mapping sont remplis avec l'**item poubelle** : `minecraft:stone` renommée **« dummies »** par défaut.
-Une vraie stone choisie dans le mapping reste une stone normale (sans nom). Les quantités des items empilables
-(poubelle comprise) sont ajustées pour que le comparateur lise exactement le signal demandé (2 par défaut) et
-retombe au signal inférieur si on retire 1 item.
+Run the **same command again**: the script finds the folder in the current directory and regenerates
+the `.litematic` inside it, using the choices you saved in the `.xlsx`.
 
-| Option | Effet |
+Want a second, independent 8-bit build for 1.21.8? Add `--new`:
+
+```
+python xor_litematic_versioned.py 8 --version 1.21.8 --new      # -> "8 bit XOR 1.21.8 (2)", then "(3)", ...
+python xor_litematic_versioned.py 8 --version 1.21.8 --folder "8 bit XOR 1.21.8 (2)"   # work on that one
+```
+
+Without a flag the script always uses the first folder (`8 bit XOR 1.21.8`) and prints a note when other
+folders exist for the same settings.
+
+## Options
+
+| Option | Effect |
 |---|---|
-| `--junk cobblestone` | change l'item poubelle (défaut `stone`) |
-| `--junk-name "autre nom"` | change son nom (défaut `dummies`) ; `--junk-name ""` retire le renommage |
-| `--no-junk` | laisse les slots restants vides |
+| `<bits>` | 8, 9, 10 or 11 (reads `<bits> bit XOR - Encoder.csv` / `- Mapping.csv`) |
+| `--version X` | Minecraft Java version (default `1.21.4`): selects the stack sizes (`items/<version>.json`) and the DataVersion written in the schematic |
+| `--signal N` | target comparator signal strength (default `2`) |
+| `--new` | always create a new project folder (`(2)`, `(3)`, ...) |
+| `--folder NAME` | use (or create) this exact project folder |
+| `--root DIR` | directory that contains the project folders (default: current directory) |
+| `--refresh` | re-download the CSV files and item lists from GitHub and overwrite the CSV copies in the project folder (your `.xlsx` is never touched) |
+| `--junk ITEM` | junk item (default `stone`), see below |
+| `--junk-name NAME` | custom name of the junk item (default `dummies`, `""` = no renaming) |
+| `--no-junk` | leave empty slots empty |
 
-Les valeurs par défaut se règlent aussi en haut du script (`JUNK_ITEM`, `JUNK_NAME`).
+Defaults can also be changed in the constants at the top of the script (`MINECRAFT_VERSION`, `SIGNAL`,
+`JUNK_ITEM`, `JUNK_NAME`, `EXTRA_STACK_SIZES`, ...).
 
-### Choisir les items avec un menu déroulant (.xlsx)
+## Choosing the items (`.xlsx` workbook)
 
-Quand les CSV sont téléchargés (premier lancement, ou `--refresh`), le script crée dans ton dossier courant
-`<bits> bit XOR - Mapping.xlsx` (aussi possible à la demande avec `--xlsx`) :
+The first time a project folder is created, the script also creates `<bits> bit XOR - Mapping.xlsx`:
 
-- feuille **Mapping** : le CSV tel quel ; dans la colonne A, chaque code a un **menu déroulant** pour choisir
-  l'ID d'item (tu peux aussi taper pour filtrer) ;
-- feuille **Items** : la liste des IDs de la version choisie avec `--version` (stack 64 / 16 / 1).
+- **Mapping** sheet, rows in code order (`00000001`, `00000010`, `00000011`, ...):
+  column A = the item (**drop-down list** of item IDs, or type to filter), column B = the **binary code**
+  of the row, which stays visible once the item is chosen, then the chests that hold the item.
+- **Items** sheet: the item IDs of the chosen Minecraft version (with their stack size).
 
-**Un item déjà choisi n'est plus proposé** et ne peut plus être retapé : la liste du menu vient de la colonne E de la
-feuille *Items*, recalculée par formules à partir des items encore absents de *Mapping*. Un doublon collé
-(le collage contourne la validation) est surligné en rouge. Pour un item modé, ajoute son ID en bas de la
-colonne A de la feuille *Items*. Une case vidée redevient un placeholder (item poubelle).
+**An item that is already chosen is no longer offered** and cannot be typed again: the list comes from
+column E of the *Items* sheet, recomputed with formulas from the items that are still absent from *Mapping*.
+A duplicate that is pasted (pasting bypasses validation) turns red, and the script reports it too.
+For a modded item, add its ID at the bottom of column A of the *Items* sheet. A cleared cell becomes a
+placeholder again.
 
-Enregistre en `.xlsx` puis relance le script : s'il trouve ce fichier, il le lit **à la place du CSV**.
-Un item choisi deux fois est aussi signalé par le script. Un `.xlsx` existant n'est jamais écrasé par
-`--refresh` ; `--xlsx` le **reconstruit en gardant tes choix** (une sauvegarde « (sauvegarde).xlsx » est créée),
-utile pour récupérer une nouvelle version du classeur ou changer de `--version`. Pour mettre le mapping rempli
-dans le dépôt, exporte la feuille *Mapping* en CSV (même format que l'original).
+Save the file as `.xlsx`, then run the script again: the workbook is read **instead of the CSV**.
+To put a filled mapping in the repository, export the *Mapping* sheet as CSV.
 
-### Installation : deux façons, au choix
+The workbook is never overwritten (not even by `--refresh`). Delete it to get a fresh one.
 
-**1. Un seul fichier** — télécharge uniquement `xor_litematic_versioned.py`. Au premier lancement, le script
-récupère tout seul ce dont il a besoin depuis ce dépôt (CSV du nombre de bits demandé, liste d'items de la
-version demandée) et le garde en cache (`~/.cache/xor-litematic/`). Les lancements suivants sont instantanés
-et fonctionnent hors ligne.
+## What is generated
 
-**2. Cloner le dépôt** — `git clone` une fois, puis `git pull` pour mettre à jour.
+- **Observer patterns**: one row per chest, rows placed one behind the other (Z axis), bits along the
+  X axis (most significant bit on the left, zero-padded on the left): `0` = `white_stained_glass`,
+  `1` = `observer[facing=up]`.
+- **No stacked 1s**: two consecutive rows never have a 1 in the same column. The script checks this on
+  every run.
 
-Dans les deux cas, un fichier présent en local (dossier courant ou dossier du script) est toujours utilisé en
-priorité : tu peux donc modifier ton `Mapping.csv` (remplacer les nombres par de vrais IDs d'items) sans rien
-d'autre à faire. `--refresh` force le re-téléchargement depuis GitHub (ignore le cache).
+  ```
+  0011        1100
+  1100   OK   1000   not allowed (column 1: two 1s in a row)
+  ```
 
-### Listes d'items par version
+- **Chests**: a double chest above each pattern. Every chosen item takes **one slot** per chest. The remaining
+  slots **and** the codes that have no chosen item yet are filled with the **junk item**: `minecraft:stone`
+  renamed **"dummies"** by default. A real stone chosen in the mapping stays a normal, unnamed stone, so the two
+  can be told apart. Item counts (junk included) are tuned so that a comparator reads exactly the target
+  signal (2 by default) and, when possible, removing one item from any slot drops it by one.
+  If you remove the name (`--junk-name ""`) and also pick the same item in the mapping, the script warns you,
+  because both would be identical.
 
-`items/<version>.json` contient, pour une version Java, tous les items classés par taille de stack (`1`, `16`,
-`64`) ainsi que la DataVersion. C'est le seul format que le script lit.
+Datasets provided: **8, 9, 10 and 11 bits**.
 
-Deux sources, par ordre de priorité (voir `tools/update_items.py`) :
+## Item lists per Minecraft version
 
-1. **Les feuilles Google Sheets de la communauté**, listées dans `tools/sheets.json` (version -> ID de la feuille).
-   L'outil lit l'onglet `Item List` (colonnes `Id` et `Stackability`) via l'export CSV, qui fonctionne tant que
-   la feuille est partagée en lecture avec « Toute personne disposant du lien ».
-2. **[PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data)** pour les versions sans feuille :
-   le script principal le récupère tout seul au moment de l'utilisation (puis le garde en cache), donc rien à
-   commiter pour ces versions.
+`items/<version>.json` holds every item of a Java version grouped by stack size (`1`, `16`, `64`) plus
+its DataVersion. Sources, in order of priority (see `tools/update_items.py`):
 
-Quand les deux existent pour une version, l'outil affiche aussi les différences entre la feuille et minecraft-data
-(items manquants, tailles de stack divergentes). Une feuille illisible ne remplace jamais un fichier existant.
+1. the community **Google Sheets** listed in `tools/sheets.json` (version -> sheet ID; tab `Item List`,
+   columns `Id` and `Stackability`), read through their CSV export, which works as long as the sheet is
+   shared as "Anyone with the link";
+2. **[PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data)** for versions without a
+   sheet: the main script downloads it by itself when needed and keeps it in a cache, so nothing has to be
+   committed for those versions.
 
-Pour ajouter une version : ajoute une ligne dans `tools/sheets.json` (`"applies_to": ["1.21.1"]` pour réutiliser
-la même feuille pour d'autres versions), puis lance le workflow ou la commande ci-dessous.
+When both exist for a version, the updater prints the differences between the sheet and minecraft-data.
+An unreadable sheet never replaces an existing file. To add a version, add a line to `tools/sheets.json`
+(`"applies_to": ["1.21.1"]` reuses a sheet for other versions), then run the workflow or:
 
 ```
-python tools/update_items.py --all          # toutes les versions de tools/sheets.json
-python tools/update_items.py 1.21.4 26.3    # certaines versions (feuille si elle existe, sinon minecraft-data)
-python tools/update_items.py --all --mcdata # + toutes les versions minecraft-data (optionnel)
+python tools/update_items.py --all          # every version of tools/sheets.json
+python tools/update_items.py 1.21.4 26.3    # selected versions (sheet if there is one, else minecraft-data)
+python tools/update_items.py --all --mcdata # + every minecraft-data version (optional)
 ```
 
-Mise à jour automatique chaque semaine par `.github/workflows/update-items.yml` (ou à la main : onglet *Actions* ->
-*Update item lists* -> *Run workflow*). Une liste maison au même format, déposée dans `items/`, prend le dessus sur
-celle téléchargée.
+`.github/workflows/update-items.yml` runs it every week (or on demand: *Actions* -> *Update item lists* ->
+*Run workflow*). A home-made list in the same format dropped into `items/` takes priority over a downloaded one.
+
+## Installation
+
+**One file**: download only `xor_litematic_versioned.py`. On first use it fetches what it needs from this
+repository (the CSV files of the requested size, the item list of the requested version) and keeps it in a
+cache (`~/.cache/xor-litematic/`), so later runs also work offline.
+
+**Clone**: `git clone` once, then `git pull` to update. A file found locally (project folder, current
+directory, script folder) always wins over a download.

@@ -2,8 +2,8 @@ name: Update item lists
 
 on:
   schedule:
-    - cron: "0 6 * * 1"      # chaque lundi
-  workflow_dispatch:          # ou à la demande (onglet Actions)
+    - cron: "0 6 * * 1"      # every Monday
+  workflow_dispatch:          # or on demand (Actions tab)
 
 permissions:
   contents: write
@@ -16,9 +16,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Regénère items/*.json (tailles de stack + DataVersion)
+      - name: Regenerate items/*.json (stack sizes + DataVersion)
         run: python tools/update_items.py --all
-      - name: Commit si changement
+      - name: Commit if changed
         run: |
           if [ -n "$(git status --porcelain items)" ]; then
             git config user.name "github-actions[bot]"

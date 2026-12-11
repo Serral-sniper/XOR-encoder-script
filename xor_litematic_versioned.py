@@ -1,36 +1,52 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-xor_litematic.py - Génère le schéma Litematica complet d'un "XOR encoder".
+xor_litematic_versioned.py - Builds the complete Litematica schematic of a "XOR encoder".
 
-Usage :
-    python xor_litematic.py <bits> [--patterns default|no-adjacent] [--signal N] [--version X]
+Usage:
+    python xor_litematic_versioned.py <bits> [--version X] [options]
 
-    <bits>        entier : 8, 9, 10, 11, 12 ...  (lit "<bits> bit XOR - Encoder.csv" et
-                  "<bits> bit XOR - Mapping.csv", dans le dossier courant, puis dans le dossier du
-                  script, puis téléchargés depuis GitHub avec cache)
-    --patterns    jeu de patterns d'observers :
-                    default      (défaut) patterns d'origine, fichiers à la racine du dépôt ;
-                    no-adjacent  deux patterns consécutifs n'ont jamais un 1 dans la même colonne
-                                 (0011 / 1100 : OK ; 1100 / 1000 : interdit), fichiers dans le
-                                 dossier « no-adjacent/ » (existe pour 8, 9, 10 et 11 bits).
-    --signal N    force de signal visée du comparateur (défaut 2)
-    --version X   version Minecraft Java, ex. 1.21.4 (défaut 1.21.4) : sert aux tailles de
-                  stack (items/<version>.json) et à la DataVersion
-    --refresh     re-télécharge CSV et listes d'items depuis GitHub (ignore le cache)
+    python xor_litematic_versioned.py 8 --version 1.21.8
+        -> creates the project folder  "8 bit XOR 1.21.8"  in the current directory, containing:
+             8 bit XOR - Encoder.csv      chest patterns (copied from the repository)
+             8 bit XOR - Mapping.csv      original item codes -> chests (copied from the repository)
+             8 bit XOR - Mapping.xlsx     the file you edit: pick one item per code from a drop-down list
+             8 bit XOR 1.21.8.litematic   the generated schematic
+    Run the same command again and the script finds that folder and regenerates the .litematic
+    inside it (picking up the choices you saved in the .xlsx).
 
-Sortie : <bits>_bit_XOR.litematic (ou <bits>_bit_XOR_no-adjacent.litematic), avec :
-  * un pattern d'observers par ligne, les patterns les uns DERRIÈRE les autres (axe Z),
-    bits à l'horizontale (axe X, bit de poids fort à gauche, complété par des 0 à gauche) :
+    python xor_litematic_versioned.py 8 --version 1.21.8 --new
+        -> creates a second, independent project folder "8 bit XOR 1.21.8 (2)" (then "(3)", ...).
+    python xor_litematic_versioned.py 8 --version 1.21.8 --folder "8 bit XOR 1.21.8 (2)"
+        -> works on one specific project folder (created if it does not exist yet).
+
+Options:
+    <bits>          8, 9, 10, 11 ... (reads "<bits> bit XOR - Encoder.csv" and "<bits> bit XOR - Mapping.csv")
+    --version X     Minecraft Java version, e.g. 1.21.8 (default 1.21.4): selects the stack sizes
+                    (items/<version>.json) and the DataVersion written in the schematic
+    --signal N      target comparator signal strength (default 2)
+    --new           always create a new project folder
+    --folder NAME   use (or create) this exact project folder
+    --root DIR      directory that contains the project folders (default: current directory)
+    --refresh       re-download the CSV files and item lists from GitHub and overwrite the CSV copies in
+                    the project folder (your .xlsx is never touched)
+    --junk ITEM     junk item that fills empty slots and stands for codes without a chosen item
+                    (default minecraft:stone)
+    --junk-name N   custom name given to the junk item (default "dummies", "" = no renaming)
+    --no-junk       leave empty slots empty
+
+Output (the .litematic):
+  * one observer pattern per row, the patterns placed one BEHIND the other (Z axis); two consecutive
+    patterns never have a 1 in the same column (0011 / 1100: OK; 1100 / 1000: not allowed).
+    Bits run along the X axis (most significant bit on the left, zero-padded on the left):
         0 = white_stained_glass, 1 = observer[facing=up]
-  * AU-DESSUS de chaque pattern (y = 1), son double coffre configuré, centré sur le pattern.
-  * chaque item occupe un seul slot ; les slots restants (et les codes pas encore choisis) sont
-    remplis avec l'item poubelle (stone renommée « dummies » par défaut, voir --junk).
-    Les quantités visent un comparateur = 2 et, si possible, retirer UN exemplaire (n'importe
-    lequel) fait tomber la lecture à 1.
+  * ABOVE each pattern (y = 1), its configured double chest, centered on the pattern.
+  * every item takes a single slot; remaining slots (and codes without a chosen item) are filled
+    with the junk item (renamed stone "dummies" by default, see --junk). Item counts are tuned so a
+    comparator reads the target signal and, when possible, removing ONE item (from any slot) drops the
+    reading by one.
 
-Valeurs par défaut : constantes en haut du script (version, signal, hauteur des coffres,
-tailles de stack à corriger...). Aucune dépendance externe : bibliothèque standard uniquement.
+Defaults can be changed in the constants at the top of the script. Standard library only.
 """
 import argparse
 import csv
@@ -39,50 +55,47 @@ import heapq
 import json
 import math
 import os
-import struct
-import sys
 import re
 import shutil
+import struct
+import sys
 import time
 import zipfile
 import xml.etree.ElementTree as ET
 from fractions import Fraction
-from xml.sax.saxutils import escape as xml_escape
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 
-# ---------------------------- Réglages ------------------------------------------------
+# ---------------------------- Settings ------------------------------------------------
 MINECRAFT_VERSION = "1.21.4"
-DEFAULT_DATA_VERSION = 4189          # utilisée si la DataVersion Mojang est injoignable
-SIGNAL = 2                           # force de signal visée du comparateur
-CHEST_Y = 1                          # hauteur des coffres (les observers sont à y = 0)
-EXTRA_STACK_SIZES = {}               # ex. {"minecraft:ender_pearl": 16}
+DEFAULT_DATA_VERSION = 4189          # used when the Mojang DataVersion cannot be fetched
+SIGNAL = 2                           # target comparator signal strength
+CHEST_Y = 1                          # chest height (observers are at y = 0)
+EXTRA_STACK_SIZES = {}               # e.g. {"minecraft:ender_pearl": 16}
 # --------------------------------------------------------------------------------------
 
-CHEST_SLOTS = 54                     # double coffre
+CHEST_SLOTS = 54                     # double chest
 CONTAINER_MAX_STACK = 64
-PATTERN_SETS = {"default": "", "no-adjacent": "no-adjacent"}   # jeu de patterns -> sous-dossier du dépôt
 
-# --- Item poubelle (réglages modifiables ici, ou avec --junk / --junk-name / --no-junk) -----------
-JUNK_ITEM = "minecraft:stone"      # complète les slots vides ET remplace les codes pas encore choisis
-PLACEHOLDER_ITEM = JUNK_ITEM
+# --- Junk item (change here, or use --junk / --junk-name / --no-junk) ----------------------
+JUNK_ITEM = "minecraft:stone"        # fills empty slots AND stands for codes with no chosen item yet
+JUNK_NAME = "dummies"                # custom name of the junk item ("" = no renaming)
 
-# Dépôt GitHub qui contient les CSV et items/<version>.json (utilisés si absents en local).
+# GitHub repository holding the CSV files and items/<version>.json (used when not found locally).
 REPO_RAW = "https://raw.githubusercontent.com/Serral-sniper/XOR-encoder-script/main"
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
                          "xor-litematic")
-LEGACY_ITEMS = False                 # True si version < 1.20.5 (ancien format d'items : Count en byte)
 
-PATTERN_TAG = ""
-JUNK_NAME = "dummies"             # nom personnalisé de l'item poubelle ("" = pas de renommage)
-NAME_FORMAT = "json"               # format du nom d'item : legacy (<1.20.5) / json (1.20.5-1.21.4) / nbt (>=1.21.5)
+# Item NBT format, set from the DataVersion actually written in the file (see main()).
+LEGACY_ITEMS = False                 # True for Minecraft < 1.20.5 (old item format: "Count" as a byte)
+NAME_FORMAT = "json"                 # custom name format: legacy (<1.20.5) / json (1.20.5-1.21.4) / nbt (>=1.21.5)
 
-# Repli : données officielles communautaires PrismarineJS/minecraft-data.
+# Fallback: community data PrismarineJS/minecraft-data.
 MCDATA_BASE = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/master/data"
 
 
 def fetch_json(url):
-    """Télécharge et décode un JSON distant (bibliothèque standard uniquement)."""
-    import json
+    """Downloads and decodes a remote JSON document (standard library only)."""
     from urllib.request import Request, urlopen
     from urllib.error import URLError, HTTPError
 
@@ -91,33 +104,26 @@ def fetch_json(url):
         with urlopen(request, timeout=20) as response:
             return json.loads(response.read().decode("utf-8"))
     except (HTTPError, URLError, TimeoutError) as exc:
-        raise RuntimeError("Impossible de récupérer les données Minecraft depuis %s : %s"
-                           % (url, exc))
+        raise RuntimeError("Could not fetch Minecraft data from %s: %s" % (url, exc))
 
 
 def load_minecraft_items(version):
     """
-    Récupère les items et leur stackSize pour la version Java demandée.
-    dataPaths.json permet de suivre les chemins réellement utilisés par
-    minecraft-data, sans supposer que le dossier porte le nom de la version.
+    Fetches the items and their stackSize for the requested Java version.
+    dataPaths.json is used to follow the paths minecraft-data really uses, without assuming the
+    folder is named after the version.
     """
     paths = fetch_json(MCDATA_BASE + "/dataPaths.json")
     versions = fetch_json(MCDATA_BASE + "/pc/common/versions.json")
 
     if version not in versions:
         supported = ", ".join(versions[-15:])
-        raise RuntimeError(
-            "Version Minecraft Java %r absente de minecraft-data. "
-            "Dernières versions disponibles : %s" % (version, supported)
-        )
+        raise RuntimeError("Minecraft Java version %r is not in minecraft-data. "
+                           "Latest available versions: %s" % (version, supported))
 
-    version_paths = paths.get("pc", {}).get(version, {})
-    items_path = version_paths.get("items")
+    items_path = paths.get("pc", {}).get(version, {}).get("items")
     if not items_path:
-        raise RuntimeError(
-            "Aucune base d'items n'est définie pour Minecraft %s dans minecraft-data."
-            % version
-        )
+        raise RuntimeError("minecraft-data has no item database for Minecraft %s." % version)
 
     raw_items = fetch_json(MCDATA_BASE + "/" + items_path + "/items.json")
     item_stacks = {}
@@ -128,14 +134,13 @@ def load_minecraft_items(version):
             item_stacks["minecraft:" + name] = stack_size
 
     if not item_stacks:
-        raise RuntimeError("La base d'items de Minecraft %s est vide ou invalide." % version)
-
+        raise RuntimeError("The item database of Minecraft %s is empty or invalid." % version)
     return item_stacks
 
 
 def fetch_repo_file(relpath, refresh=False):
-    """Retourne le chemin local d'un fichier du dépôt GitHub (téléchargé une fois, puis mis en
-    cache dans CACHE_DIR). None si introuvable / hors ligne et pas de copie en cache."""
+    """Returns the local path of a file of the GitHub repository (downloaded once, then cached in
+    CACHE_DIR). None if it cannot be found / we are offline and there is no cached copy."""
     from urllib.request import Request, urlopen
     dest = os.path.join(CACHE_DIR, *relpath.split("/"))
     if os.path.isfile(dest) and not refresh:
@@ -148,7 +153,7 @@ def fetch_repo_file(relpath, refresh=False):
         with open(dest + ".tmp", "wb") as f:
             f.write(data)
         os.replace(dest + ".tmp", dest)
-        print("  téléchargé : %s" % relpath)
+        print("  downloaded: %s" % relpath)
         return dest
     except Exception:
         return dest if os.path.isfile(dest) else None
@@ -166,10 +171,11 @@ def load_items_file(path):
 
 
 def get_item_stacks(version, dirs, refresh):
-    """Ordre : items/<version>.json local -> dépôt GitHub (feuilles, avec cache)
-    -> minecraft-data en direct (puis mis en cache pour les prochains lancements)."""
+    """Order: local items/<version>.json -> GitHub repository (spreadsheet-based lists, cached)
+    -> minecraft-data live (then cached for the next runs)."""
     rel = "items/%s.json" % version
-    path = next((os.path.join(d, rel) for d in dirs if os.path.isfile(os.path.join(d, rel))), None)
+    path = None if refresh else next((os.path.join(d, rel) for d in dirs
+                                      if os.path.isfile(os.path.join(d, rel))), None)
     if path is None:
         path = fetch_repo_file(rel, refresh)
     if path:
@@ -177,10 +183,10 @@ def get_item_stacks(version, dirs, refresh):
 
     cached = os.path.join(CACHE_DIR, "items", "%s.mcdata.json" % version)
     if os.path.isfile(cached) and not refresh:
-        print("  ~ pas de feuille pour %s : liste minecraft-data en cache" % version)
+        print("  ~ no spreadsheet list for %s: using the cached minecraft-data list" % version)
         return load_items_file(cached)
 
-    print("  ~ pas de feuille pour %s : récupération sur minecraft-data" % version)
+    print("  ~ no spreadsheet list for %s: fetching minecraft-data" % version)
     stacks = load_minecraft_items(version)
     doc = {"minecraft_version": version, "data_version": None, "source": "PrismarineJS/minecraft-data",
            "stack_sizes": {str(sz): sorted(n[len("minecraft:"):] for n, v in stacks.items() if v == sz)
@@ -196,24 +202,18 @@ def get_item_stacks(version, dirs, refresh):
 
 def load_minecraft_data_version(version):
     """
-    Récupère le world_version (DataVersion NBT) depuis le manifeste officiel Mojang.
-    Retourne None si la version n'est pas publiée dans le manifeste.
+    Fetches the world_version (NBT DataVersion) from the official Mojang manifest.
+    Returns None when the version is not published in the manifest.
     """
-    manifest = fetch_json(
-        "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
-    )
+    manifest = fetch_json("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
     entry = next((v for v in manifest.get("versions", []) if v.get("id") == version), None)
     if not entry:
         return None
-    metadata = fetch_json(entry["url"])
-    return metadata.get("world_version")
-
-
-# Item utilisé tant que la colonne item_id contient encore des nombres (placeholders).
+    return fetch_json(entry["url"]).get("world_version")
 
 
 # --------------------------------------------------------------------------------------
-# Écriture NBT minimale (big-endian) + format .litematic
+# Minimal NBT writer (big-endian) + .litematic format
 # --------------------------------------------------------------------------------------
 T_BYTE, T_SHORT, T_INT, T_LONG, T_STRING, T_LIST, T_COMPOUND, T_LONG_ARRAY = 1, 2, 3, 4, 8, 9, 10, 12
 
@@ -259,7 +259,7 @@ def _w_payload(out, tid, v):
         out.append(struct.pack(">i", len(v)))
         out.append(struct.pack(">%dq" % len(v), *v))
     else:
-        raise ValueError("type NBT inconnu %r" % tid)
+        raise ValueError("unknown NBT type %r" % tid)
 
 
 def nbt_bytes(root):
@@ -270,12 +270,12 @@ def nbt_bytes(root):
 
 
 class Region:
-    """Une région Litematica : blocs + block entities. Coordonnées relatives (0..size-1)."""
+    """One Litematica region: blocks + block entities. Relative coordinates (0..size-1)."""
 
     def __init__(self, name):
         self.name = name
         self.blocks = {}          # (x,y,z) -> (block_name, props_tuple)
-        self.tile_entities = []   # liste de dict NBT
+        self.tile_entities = []   # list of NBT dicts
 
     def set(self, x, y, z, name, props=None):
         self.blocks[(x, y, z)] = (name, tuple(sorted((props or {}).items())))
@@ -356,26 +356,10 @@ def write_litematic(path, region, author, description, data_version):
 
 
 # --------------------------------------------------------------------------------------
-# Lecture des CSV
+# CSV reading
 # --------------------------------------------------------------------------------------
-def find_file(filename, dirs, refresh=False, subdir=""):
-    """Cherche le fichier en local (tel quel, puis avec espaces -> underscores, car certains
-    téléchargements transforment « 8 bit XOR - Encoder.csv » en « 8_bit_XOR_-_Encoder.csv »).
-    Avec `subdir` (ex. « no-adjacent »), seul ce sous-dossier est examiné, en local comme sur le dépôt.
-    Sinon le télécharge depuis le dépôt GitHub (avec cache)."""
-    search = [os.path.join(d, subdir) for d in dirs] if subdir else dirs
-    for name in (filename, filename.replace(" ", "_")):
-        for d in search:
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                return p
-    rel = (subdir + "/" if subdir else "")
-    return (fetch_repo_file(rel + filename, refresh)
-            or fetch_repo_file(rel + filename.replace(" ", "_"), refresh))
-
-
 def read_encoder(path, bits):
-    """-> liste de (chest_index, decimal, binaire_str_du_csv) triée par chest_index."""
+    """-> list of (chest_index, decimal, binary_string_from_csv) sorted by chest_index."""
     rows = []
     with open(path, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
@@ -383,37 +367,61 @@ def read_encoder(path, bits):
             dec = int(r["decimal_value"])
             binary = [v for k, v in r.items() if k.startswith("binary")][0].strip()
             if int(binary, 2) != dec:
-                raise ValueError("Encoder: incohérence chest %d (%s != %d)" % (idx, binary, dec))
+                raise ValueError("Encoder: inconsistent chest %d (%s != %d)" % (idx, binary, dec))
             if dec >= (1 << bits):
-                raise ValueError("Encoder: la valeur %d dépasse %d bits (chest %d)" % (dec, bits, idx))
+                raise ValueError("Encoder: value %d does not fit in %d bits (chest %d)" % (dec, bits, idx))
             rows.append((idx, dec, binary))
     rows.sort()
     return rows
 
 
-def mapping_from_rows(rows):
-    """rows (en-tête compris) -> liste de (item_label, [chest_index, ...])."""
-    out = []
+def parse_mapping_rows(rows):
+    """rows (header included) -> (number_of_chest_columns, [(label, code | None, [chest_index, ...])]).
+    A header column named "code" (binary code, added by the .xlsx workbook) is recognised and is
+    never mistaken for a chest."""
+    header = [str(c).strip().lower() for c in rows[0]]
+    code_col = header.index("code") if "code" in header else None
+    n_chest_cols = len(header) - 1 - (1 if code_col is not None else 0)
+    entries = []
     for n, r in enumerate(rows[1:]):
-        chests = [int(x) for x in r[1:] if str(x).strip() != ""]
+        r = list(r)
         label = str(r[0]).strip() if r else ""
+        code = str(r[code_col]).strip() if code_col is not None and len(r) > code_col else None
+        chests = [int(x) for i, x in enumerate(r) if i not in (0, code_col) and str(x).strip() != ""]
         if not label:
             if not chests:
                 continue
-            label = str(n)       # case vidée dans le tableur : le code redevient un placeholder
-        out.append((label, chests))
-    return out
+            label = str(int(code, 2)) if code else str(n)   # cell cleared in the spreadsheet: placeholder again
+        entries.append((label, code or None, chests))
+    return max(n_chest_cols, 0), entries
+
+
+def mapping_from_rows(rows):
+    """rows (header included) -> list of (item_label, [chest_index, ...])."""
+    return [(label, chests) for label, _, chests in parse_mapping_rows(rows)[1]]
 
 
 def read_mapping(path):
-    """-> liste de (item_label, [chest_index, ...]) dans l'ordre du fichier CSV."""
+    """-> list of (item_label, [chest_index, ...]) in the order of the CSV file."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         return mapping_from_rows(list(csv.reader(f)))
 
 
+def entries_from_csv(path, bits):
+    """Repository Mapping CSV -> (chest_columns, [(label, binary_code, chests)]) sorted by code."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        n_cols, ents = parse_mapping_rows(list(csv.reader(f)))
+    out = []
+    for label, _, chests in ents:
+        if not label.lstrip("-").isdigit():
+            sys.exit("%s: the item_id column must contain the original codes (numbers)." % path)
+        out.append((label, format(int(label), "0%db" % bits), chests))
+    return n_cols, sorted(out, key=lambda e: int(e[0]))
+
+
 # --------------------------------------------------------------------------------------
-# Classeur Excel (.xlsx) du Mapping avec menu déroulant des IDs d'items
-# (écriture/lecture minimales en bibliothèque standard : un .xlsx est un zip de XML)
+# Mapping workbook (.xlsx) with a drop-down list of item IDs
+# (minimal writer/reader using the standard library only: an .xlsx is a zip of XML files)
 # --------------------------------------------------------------------------------------
 _NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _RNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -428,7 +436,7 @@ def _col_letters(n):
 
 
 def _sheet_xml(rows, widths, tail=""):
-    """rows : listes de cellules (str, int, ou ("f", formule)). widths : [(largeur, masquée), ...]."""
+    """rows: lists of cells (str, int, or ("f", formula)). widths: [(width, hidden), ...]."""
     out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
            '<worksheet xmlns="%s"><sheetViews><sheetView workbookViewId="0">'
            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
@@ -455,22 +463,24 @@ def _sheet_xml(rows, widths, tail=""):
     return "".join(out)
 
 
-ITEMS_SPARE_ROWS = 100      # lignes vides en bas de la feuille Items (pour ajouter des items modés)
+ITEMS_SPARE_ROWS = 100      # empty rows at the bottom of the Items sheet (to add modded items)
 
 
-def write_mapping_xlsx(path, mapping_rows, item_ids, version):
-    """Feuille 'Mapping' = le CSV tel quel (colonne A : menu déroulant des IDs d'items),
-    feuille 'Items' = liste des IDs de la version. Enregistrer la feuille 'Mapping' en CSV
-    redonne exactement le format du dépôt.
+def write_mapping_xlsx(path, entries, n_chest_cols, item_ids, version):
+    """'Mapping' sheet: A = item (drop-down list), B = binary code of the row (fixed, always visible),
+    then the chest columns. 'Items' sheet = list of the item IDs of the Minecraft version.
 
-    Un item déjà choisi n'est plus proposé et ne peut plus être retapé : la liste du menu déroulant
-    ('Items'!E) est recalculée par formules à partir des items encore absents de 'Mapping'!A."""
-    typed = []
-    for r in mapping_rows:
-        typed.append([int(c) if re.fullmatch(r"-?\d+", c.strip() or "x") else c for c in r])
+    An item that was already chosen is no longer offered and cannot be typed again: the drop-down
+    list ('Items'!E) is recomputed with formulas from the items that are still absent from 'Mapping'!A.
+    entries: [(label, binary_code, [chests...])] in code order."""
+    n_chest_cols = max(n_chest_cols, max((len(e[2]) for e in entries), default=1))
+    typed = [["item_id", "code"] + ["chest_%d" % k for k in range(1, n_chest_cols + 1)]]
+    for label, code, chests in entries:
+        typed.append([int(label) if re.fullmatch(r"-?\d+", label) else label, code]
+                     + list(chests) + [""] * (n_chest_cols - len(chests)))
     n_items = len(item_ids)
-    last_map = max(2, len(typed))                       # dernière ligne de 'Mapping'
-    last_item = n_items + 1 + ITEMS_SPARE_ROWS          # dernière ligne de 'Items' (spare compris)
+    last_map = max(2, len(typed))                       # last row of 'Mapping'
+    last_item = n_items + 1 + ITEMS_SPARE_ROWS          # last row of 'Items' (spare rows included)
     map_rng = "Mapping!$A$2:$A$%d" % last_map
 
     tail = (
@@ -478,19 +488,22 @@ def write_mapping_xlsx(path, mapping_rows, item_ids, version):
         '<formula>AND(NOT(ISNUMBER(A2)),A2&lt;&gt;"",COUNTIF($A$2:$A$%d,A2)&gt;1)</formula></cfRule>'
         '</conditionalFormatting>'
         '<dataValidations count="1"><dataValidation type="list" errorStyle="stop" allowBlank="1" '
-        'showInputMessage="1" showErrorMessage="1" errorTitle="Item indisponible" '
-        'error="Cet ID est déjà utilisé ou absent de la feuille Items (item modé : ajoute-le en bas de la '
-        'colonne A de la feuille Items)." '
-        'promptTitle="Item" prompt="Choisis un ID dans la liste : seuls les items pas encore utilisés sont proposés." '
+        'showInputMessage="1" showErrorMessage="1" errorTitle="Item unavailable" '
+        'error="This ID is already used or missing from the Items sheet (modded item: add it at the '
+        'bottom of column A of the Items sheet)." '
+        'promptTitle="Item" prompt="Pick an ID from the list: only items that are not used yet are offered." '
         'sqref="A2:A%d"><formula1>Items!$E$2:$E$%d</formula1></dataValidation></dataValidations>'
         % (last_map, last_map, last_map, last_item))
-    width1 = [(34, False)] + [(10, False)] * (max(len(r) for r in typed) - 1)
+    width1 = [(34, False), (14, False)] + [(10, False)] * n_chest_cols
 
-    items_rows = [["item_id", "stack", "", "calcul", "Disponibles", "", "Minecraft Java %s" % version]]
-    notes = ["Feuille 'Mapping', colonne A : remplace chaque code par un ID de la colonne E (menu déroulant).",
-             "Un item déjà choisi disparaît de la liste et ne peut plus être retapé (doublon rouge si collé).",
-             "Item modé : ajoute son ID en bas de la colonne A (sous la liste).",
-             "Puis relance le script (il lit ce .xlsx en priorité) ou exporte 'Mapping' en CSV."]
+    items_rows = [["item_id", "stack", "", "calc", "Available", "", "Minecraft Java %s" % version]]
+    notes = ["'Mapping' sheet, column A: replace each number with an ID from column E (drop-down list).",
+             "Column B 'code' keeps the binary code of each row, even after you have picked the item.",
+             "An item that is already used disappears from the list and cannot be typed again "
+             "(duplicates turn red if pasted).",
+             "Modded item: add its ID at the bottom of column A (below the list).",
+             "Then run the script again: it reads this workbook instead of the CSV "
+             "(or export the 'Mapping' sheet as CSV)."]
     for r in range(2, last_item + 1):
         idx = r - 2
         iid, sz = item_ids[idx] if idx < n_items else ("", "")
@@ -545,8 +558,8 @@ def write_mapping_xlsx(path, mapping_rows, item_ids, version):
 
 
 def read_xlsx_first_sheet(path):
-    """Première feuille d'un .xlsx -> liste de lignes (listes de str). Gère les chaînes partagées
-    (cas d'un fichier réenregistré par Excel / LibreOffice / Google Sheets)."""
+    """First sheet of an .xlsx -> list of rows (lists of str). Handles shared strings
+    (the case of a file saved again by Excel / LibreOffice / Google Sheets)."""
     q = lambda tag: "{%s}%s" % (_NS, tag)
     with zipfile.ZipFile(path) as z:
         shared = []
@@ -585,18 +598,9 @@ def read_xlsx_first_sheet(path):
     return rows
 
 
-def find_local(names, dirs):
-    for name in names:
-        for d in dirs:
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                return p
-    return None
-
-
 def normalize_item(label, state):
-    """Retourne (id d'item Minecraft, est_poubelle). Les nombres (codes pas encore choisis) sont
-    des placeholders : ils deviennent l'item poubelle (None ici, remplacé par l'appelant)."""
+    """Returns the Minecraft item id. Numbers (codes with no chosen item yet) are placeholders:
+    they return None here and the caller replaces them with the junk item."""
     if label.lstrip("-").isdigit():
         state["placeholders"] += 1
         return None
@@ -612,19 +616,20 @@ def stack_size(item, extra, item_stacks, state):
     state["unknown"].add(item)
     return 64
 
+
 # --------------------------------------------------------------------------------------
-# Calcul du signal du comparateur + répartition des quantités
+# Comparator signal + item count balancing
 # --------------------------------------------------------------------------------------
 def _f32(x):
-    """Arrondi en float 32 bits, comme les `float` Java du comparateur."""
+    """Rounds to a 32-bit float, like the Java `float` used by the comparator."""
     return struct.unpack(">f", struct.pack(">f", x))[0]
 
 
 def comparator_signal(entries):
     """
-    Reproduit AbstractContainerMenu.getRedstoneSignalFromContainer (double coffre, 54 slots),
-    y compris l'arithmétique en float 32 bits de Minecraft.
-    entries : liste de (count, stack_max_de_l_item) pour les slots non vides.
+    Reproduces AbstractContainerMenu.getRedstoneSignalFromContainer (double chest, 54 slots),
+    including Minecraft's 32-bit float arithmetic.
+    entries: list of (count, item_max_stack) for the non-empty slots.
     """
     f = _f32(0.0)
     any_item = False
@@ -640,7 +645,7 @@ def comparator_signal(entries):
 
 
 def removal_ok(counts, maxes, signal):
-    """Vrai si retirer 1 exemplaire de N'IMPORTE QUEL slot donne exactement signal-1."""
+    """True if removing 1 item from ANY slot gives exactly signal-1."""
     for i in range(len(counts)):
         trial = list(counts)
         trial[i] -= 1
@@ -656,9 +661,8 @@ def _lcm(a, b):
 
 def even_counts(ms, w, R):
     """
-    Répartit R unités supplémentaires (en 1/L) le plus également possible : on ajoute
-    toujours 1 exemplaire au slot le moins rempli à qui il reste de la place.
-    Retourne la liste des quantités, ou None si la somme exacte n'est pas atteinte.
+    Spreads R extra units (in 1/L) as evenly as possible: always add 1 item to the least filled
+    slot that still has room. Returns the list of counts, or None if the exact sum is not reached.
     """
     counts = [1] * len(ms)
     heap = [(1, w[i], i) for i in range(len(ms)) if ms[i] > 1]
@@ -674,18 +678,18 @@ def even_counts(ms, w, R):
 
 
 def _counts_for_total(ms, w, base, T, accept):
-    """Quantités (>= 1 par slot) dont la somme pondérée vaut exactement T (en 1/L) et
-    qu'`accept` valide ; None sinon. Essaie d'abord la répartition la plus égale, puis
-    une solution exacte par programmation dynamique (sac à dos borné)."""
+    """Counts (>= 1 per slot) whose weighted sum is exactly T (in 1/L) and which `accept` validates;
+    None otherwise. Tries the most even spread first, then an exact solution by dynamic
+    programming (bounded knapsack)."""
     R = T - base
     if R < 0:
         return None
     n = len(ms)
-    layers = [1]                               # bit k = k unités extra atteignables
+    layers = [1]                               # bit k = k extra units reachable
     mask = (1 << (R + 1)) - 1
     for i in range(n):
         cur, nxt = layers[-1], 0
-        for e in range(ms[i]):                 # e exemplaires supplémentaires, 0..m-1
+        for e in range(ms[i]):                 # e extra items, 0..m-1
             if e * w[i] > R:
                 break
             nxt |= (cur << (e * w[i])) & mask
@@ -696,7 +700,7 @@ def _counts_for_total(ms, w, base, T, accept):
     if even is not None and accept(even):
         return even
     counts, rem = [1] * n, R
-    for i in range(n - 1, -1, -1):             # retour arrière
+    for i in range(n - 1, -1, -1):             # backtracking
         for e in range(min(ms[i] - 1, rem // w[i]) + 1):
             if (layers[i] >> (rem - e * w[i])) & 1:
                 counts[i] += e
@@ -707,22 +711,22 @@ def _counts_for_total(ms, w, base, T, accept):
 
 def balance_counts(maxes, signal):
     """
-    Choisit la quantité de chaque slot. Soit S = somme(count_i / stack_i),
-    lo = (signal-1)*54/14 (seuil bas du palier `signal`).
-      * signal exact          <=>  lo <= S < signal*54/14
-      * -1 item => signal-1   <=>  S < lo + 1/max(stack_i)   (fenêtre très étroite)
-    1) mode "strict"  : les deux conditions (fenêtre étroite, recherche exacte) ;
-    2) mode "relaxed" : seulement le signal exact, S le plus proche possible de lo
-       (répartition moins parfaite, mais tous les slots restent occupés).
-    Retourne (counts, mode) avec mode in {"strict", "relaxed", "fail"}.
+    Chooses the item count of each slot. Let S = sum(count_i / stack_i),
+    lo = (signal-1)*54/14 (lower bound of the `signal` step).
+      * exact signal            <=>  lo <= S < signal*54/14
+      * removing 1 item => signal-1   <=>  S < lo + 1/max(stack_i)   (very narrow window)
+    1) "strict" mode : both conditions (narrow window, exact search);
+    2) "relaxed" mode: only the exact signal, S as close as possible to lo
+       (less perfect spread, but every slot stays occupied).
+    Returns (counts, mode) with mode in {"strict", "relaxed", "fail"}.
     """
     n = len(maxes)
     ms = [min(CONTAINER_MAX_STACK, m) for m in maxes]
     L = 1
     for m in ms:
         L = _lcm(L, m)
-    w = [L // m for m in ms]                       # poids d'un exemplaire, en unités de 1/L
-    base = sum(w)                                  # tous les slots à 1 exemplaire
+    w = [L // m for m in ms]                       # weight of one item, in units of 1/L
+    base = sum(w)                                  # every slot holds 1 item
     lo = Fraction((signal - 1) * CHEST_SLOTS, 14)
     hi = Fraction(signal * CHEST_SLOTS, 14)
     w_min = min(w)
@@ -731,15 +735,14 @@ def balance_counts(maxes, signal):
     strict = lambda c: comparator_signal(pairs(c)) == signal and removal_ok(c, maxes, signal)
     relaxed = lambda c: comparator_signal(pairs(c)) == signal
 
-    T = max(math.ceil(lo * L), base)
     t = math.ceil(lo * L)
-    while t - w_min < lo * L:                      # fenêtre stricte
+    while t - w_min < lo * L:                      # strict window
         c = _counts_for_total(ms, w, base, t, strict)
         if c:
             return c, "strict"
         t += 1
     t = max(math.ceil(lo * L), base)
-    while t < hi * L:                              # signal exact seulement
+    while t < hi * L:                              # exact signal only
         c = _counts_for_total(ms, w, base, t, relaxed)
         if c:
             return c, "relaxed"
@@ -748,18 +751,18 @@ def balance_counts(maxes, signal):
 
 
 def fill_with_junk(items, maxes, junk, junk_max):
-    """Complète jusqu'à 54 slots avec l'item poubelle `junk` (un slot chacun) : chaque vrai item
-    garde un seul slot, tous les slots sont occupés. Retourne (items, maxes, nb_slots_ajoutes)."""
+    """Completes the chest up to 54 slots with the junk item (one slot each): every real item
+    keeps a single slot and all slots are occupied. Returns (items, maxes, added_slots)."""
     extra = max(0, CHEST_SLOTS - len(items))
     return list(items) + [junk] * extra, list(maxes) + [junk_max] * extra, extra
 
 
 # --------------------------------------------------------------------------------------
-# Générateur
+# Schematic builder
 # --------------------------------------------------------------------------------------
 def make_slot(i, item, count, custom_name=""):
-    """Un slot de coffre (0-26) au format d'items de la version Minecraft choisie.
-    `custom_name` : nom personnalisé (ex. « dummies »), "" pour aucun."""
+    """One chest slot (0-26) in the item format of the chosen Minecraft version.
+    `custom_name`: custom name (e.g. "dummies"), "" for none."""
     slot = {"Slot": nbyte(i % 27), "id": nstr(item)}
     text_json = json.dumps({"text": custom_name}, ensure_ascii=False)
     if NAME_FORMAT == "legacy":                       # Minecraft < 1.20.5
@@ -768,49 +771,49 @@ def make_slot(i, item, count, custom_name=""):
             slot["tag"] = ncomp({"display": ncomp({"Name": nstr(text_json)})})
     else:
         slot["count"] = nint(count)
-        if custom_name:                               # 1.20.5-1.21.4 : JSON ; >= 1.21.5 : texte NBT
+        if custom_name:                               # 1.20.5-1.21.4: JSON ; >= 1.21.5: NBT text
             slot["components"] = ncomp({"minecraft:custom_name":
                                         nstr(text_json if NAME_FORMAT == "json" else custom_name)})
     return slot
 
 
-def build_encoder(bits, encoder, mapping, item_stacks, junk=JUNK_ITEM, fill=True):
+def build_encoder(bits, encoder, mapping, item_stacks, junk=JUNK_ITEM, fill=True, region_name=None):
     state = {"placeholders": 0, "unknown": set()}
     chest_ids = [e[0] for e in encoder]
-    contents = {c: [] for c in chest_ids}            # chest -> [item_id, ...] (ordre du Mapping)
+    contents = {c: [] for c in chest_ids}            # chest -> [(item_id, is_junk), ...] (Mapping order)
     for label, chests in mapping:
         item = normalize_item(label, state)
-        is_junk = item is None                       # code pas encore choisi -> item poubelle
+        is_junk = item is None                       # code with no chosen item yet -> junk item
         item = junk if is_junk else item
         for c in chests:
             if c not in contents:
-                raise ValueError("Le Mapping référence le coffre %d absent de l'Encoder" % c)
+                raise ValueError("The Mapping references chest %d which is not in the Encoder" % c)
             contents[c].append((item, is_junk))
 
-    reg = Region("%d_bit_XOR%s" % (bits, PATTERN_TAG))
+    reg = Region(region_name or "%d_bit_XOR" % bits)
     report = []
-    # Convention vanilla (ChestBlock.getConnectedDirection) : pour facing=south,
-    # left -> partenaire à l'OUEST (left est donc à l'EST), right -> partenaire à l'EST.
+    # Vanilla convention (ChestBlock.getConnectedDirection): for facing=south,
+    # "left" has its partner to the WEST (so left is on the EAST), "right" has its partner to the EAST.
     left_dx, right_dx = 1, 0
-    chest_x0 = (bits - 2) // 2                       # double coffre centré sur le pattern
+    chest_x0 = (bits - 2) // 2                       # double chest centered on the pattern
 
     for row, (c, dec, binary) in enumerate(encoder):
-        # --- pattern d'observers : une ligne par coffre, les lignes les unes derrière les autres (Z)
+        # --- observer pattern: one row per chest, rows placed one behind the other (Z)
         for x, ch in enumerate(binary.zfill(bits)):
             if ch == "1":
                 reg.set(x, 0, row, "minecraft:observer", {"facing": "up", "powered": "false"})
             else:
                 reg.set(x, 0, row, "minecraft:white_stained_glass")
 
-        # --- coffre configuré au-dessus du pattern
+        # --- configured chest above the pattern
         items = [it for it, _ in contents[c]]
-        flags = [fj for _, fj in contents[c]]       # True = item poubelle (renommé)
+        flags = [fj for _, fj in contents[c]]       # True = junk item (renamed)
         if len(items) > CHEST_SLOTS:
-            raise ValueError("Coffre %d : %d items > %d slots" % (c, len(items), CHEST_SLOTS))
+            raise ValueError("Chest %d: %d items > %d slots" % (c, len(items), CHEST_SLOTS))
         maxes = [stack_size(it, EXTRA_STACK_SIZES, item_stacks, state) for it in items]
         n_items = len(items)
         added = 0
-        if fill:              # slots vides -> item poubelle (--no-junk pour les laisser vides)
+        if fill:              # empty slots -> junk item (--no-junk to leave them empty)
             items, maxes, added = fill_with_junk(items, maxes, junk,
                                                  stack_size(junk, EXTRA_STACK_SIZES, item_stacks, state))
             flags = flags + [True] * added
@@ -824,7 +827,7 @@ def build_encoder(bits, encoder, mapping, item_stacks, junk=JUNK_ITEM, fill=True
 
         slots = [make_slot(i, it, cnt, JUNK_NAME if flags[i] else "")
                  for i, (it, cnt) in enumerate(zip(items, counts))]
-        # Chaque moitié a ses slots 0-26 : les 27 premiers vont à droite, les 27 suivants à gauche.
+        # Each half has its own slots 0-26: the first 27 go to the right half, the next 27 to the left.
         halves = {"right": slots[:27], "left": slots[27:]}
         for typ, dx in (("left", left_dx), ("right", right_dx)):
             props = {"facing": "south", "type": typ, "waterlogged": "false"}
@@ -840,8 +843,8 @@ _DELTA = {"east": (1, 0), "west": (-1, 0), "south": (0, 1), "north": (0, -1)}
 
 
 def verify_double_chests(region):
-    """Chaque coffre double doit avoir, dans sa direction connectée, un coffre de même
-    orientation et de type opposé. Retourne la liste des coffres orphelins."""
+    """Every double chest must have, in its connected direction, a chest with the same facing
+    and the opposite type. Returns the list of orphan chests."""
     bad = []
     for (x, y, z), (name, props) in region.blocks.items():
         if name != "minecraft:chest":
@@ -861,117 +864,173 @@ def verify_double_chests(region):
 
 
 # --------------------------------------------------------------------------------------
+# Project folders: "<bits> bit XOR <version>", "<bits> bit XOR <version> (2)", ...
+# --------------------------------------------------------------------------------------
+def project_name(base, n):
+    return base if n == 1 else "%s (%d)" % (base, n)
+
+
+def existing_projects(root, base):
+    """Names of the existing project folders for this base name, in numeric order."""
+    return [project_name(base, n) for n in range(1, 200)
+            if os.path.isdir(os.path.join(root, project_name(base, n)))]
+
+
+def choose_project(root, base, new, folder):
+    """Returns (folder_name, already_exists, other_existing_folders)."""
+    if folder:
+        return folder, os.path.isdir(os.path.join(root, folder)), []
+    existing = existing_projects(root, base)
+    if new:
+        n = 1
+        while os.path.isdir(os.path.join(root, project_name(base, n))):
+            n += 1
+        return project_name(base, n), False, []
+    if existing:
+        return existing[0], True, existing[1:]
+    return base, False, []
+
+
+def ensure_data_file(project_dir, filename, search_dirs, refresh):
+    """Makes sure `filename` is inside the project folder and returns its path (None if it cannot
+    be found). A copy already in the folder is kept unless `refresh` is set; otherwise the file is
+    copied from the first of `search_dirs` that has it, or downloaded from the GitHub repository."""
+    variants = (filename, filename.replace(" ", "_"))     # some downloads turn spaces into underscores
+    dest = os.path.join(project_dir, filename)
+    if not refresh:
+        for name in variants:
+            p = os.path.join(project_dir, name)
+            if os.path.isfile(p):
+                return p
+    src = None
+    if not refresh:
+        for name in variants:
+            for d in search_dirs:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    src = p
+                    break
+            if src:
+                break
+    if not src:
+        src = fetch_repo_file(filename, refresh) or fetch_repo_file(filename.replace(" ", "_"), refresh)
+    if not src:
+        return dest if os.path.isfile(dest) else None
+    if os.path.abspath(src) != os.path.abspath(dest):
+        shutil.copyfile(src, dest)
+    return dest
+
+
+# --------------------------------------------------------------------------------------
 def main():
-    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS, JUNK_NAME, NAME_FORMAT, PATTERN_TAG
+    global SIGNAL, MINECRAFT_VERSION, LEGACY_ITEMS, JUNK_NAME, NAME_FORMAT
     ap = argparse.ArgumentParser(
-        description="Génère le litematic complet (observers + coffres) de l'encodeur XOR.")
-    ap.add_argument("bits", type=int, help="nombre de bits (8, 9, 10, 11, 12 ...)")
-    ap.add_argument("--signal", type=int, default=SIGNAL,
-                    help="force de signal visée du comparateur, 1-15 (défaut %d)" % SIGNAL)
+        description="Builds the complete litematic (observers + chests) of the XOR encoder, "
+                    "inside a project folder named '<bits> bit XOR <version>'.")
+    ap.add_argument("bits", type=int, help="number of bits (8, 9, 10, 11 ...)")
     ap.add_argument("--version", "--minecraft-version", dest="version", default=MINECRAFT_VERSION,
-                    help="version Minecraft Java, ex. 1.21.4 (défaut %s)" % MINECRAFT_VERSION)
+                    help="Minecraft Java version, e.g. 1.21.8 (default %s)" % MINECRAFT_VERSION)
+    ap.add_argument("--signal", type=int, default=SIGNAL,
+                    help="target comparator signal strength, 1-15 (default %d)" % SIGNAL)
+    ap.add_argument("--new", action="store_true",
+                    help="always create a new project folder: '<bits> bit XOR <version> (2)', (3), ...")
+    ap.add_argument("--folder", default=None,
+                    help="use (or create) this exact project folder instead of the automatic name")
+    ap.add_argument("--root", default=".",
+                    help="directory that contains the project folders (default: current directory)")
     ap.add_argument("--refresh", action="store_true",
-                    help="re-télécharge CSV et listes d'items depuis le dépôt (ignore le cache)")
+                    help="re-download the CSV files and item lists from GitHub and overwrite the CSV "
+                         "copies in the project folder (the .xlsx workbook is never touched)")
     ap.add_argument("--junk", default=JUNK_ITEM,
-                    help="item poubelle : complète les slots vides et remplace les codes pas encore choisis "
-                         "(défaut %s)" % JUNK_ITEM)
+                    help="junk item: fills empty slots and stands for codes with no chosen item "
+                         "(default %s)" % JUNK_ITEM)
     ap.add_argument("--junk-name", default=JUNK_NAME,
-                    help="nom personnalisé donné à l'item poubelle (défaut « %s », \"\" = pas de renommage)" % JUNK_NAME)
-    ap.add_argument("--no-junk", action="store_true",
-                    help="ne remplit pas les slots vides")
-    ap.add_argument("--patterns", choices=sorted(PATTERN_SETS), default="default",
-                    help="default : patterns d'origine ; no-adjacent : deux patterns consécutifs n'ont jamais "
-                         "un 1 dans la même colonne (fichiers du dossier no-adjacent/)")
-    ap.add_argument("--xlsx", action="store_true",
-                    help="crée « <bits> bit XOR - Mapping.xlsx » (menu déroulant des IDs d'items) à partir du "
-                         "CSV. Fait automatiquement quand le CSV est téléchargé ou avec --refresh. S'il "
-                         "existe déjà, il est reconstruit en gardant tes choix (sauvegarde créée)")
+                    help="custom name given to the junk item (default \"%s\", \"\" = no renaming)" % JUNK_NAME)
+    ap.add_argument("--no-junk", action="store_true", help="leave empty slots empty")
     a = ap.parse_args()
     if not 1 <= a.signal <= 15:
-        ap.error("--signal doit être entre 1 et 15")
-    SIGNAL, MINECRAFT_VERSION = a.signal, a.version
-    try:
-        LEGACY_ITEMS = tuple(int(x) for x in a.version.split(".")) < (1, 20, 5)
-        NAME_FORMAT = ("legacy" if LEGACY_ITEMS else
-                       "json" if tuple(int(x) for x in a.version.split(".")) < (1, 21, 5) else "nbt")
-    except ValueError:
-        LEGACY_ITEMS, NAME_FORMAT = False, "nbt"
-    JUNK_NAME = a.junk_name
-    PATTERN_TAG = "_" + a.patterns if PATTERN_SETS[a.patterns] else ""
+        ap.error("--signal must be between 1 and 15")
+    if a.new and a.folder:
+        ap.error("--new and --folder cannot be used together")
+    SIGNAL, MINECRAFT_VERSION, JUNK_NAME = a.signal, a.version, a.junk_name
 
     here = os.path.dirname(os.path.abspath(__file__))
-    dirs = [os.getcwd(), here]
+    root = os.path.abspath(a.root)
+    search_dirs = []
+    for d in (root, os.getcwd(), here):                       # where source files / item lists may live
+        if d not in search_dirs:
+            search_dirs.append(d)
+
+    # ---- project folder ----------------------------------------------------------------
+    base = "%d bit XOR %s" % (a.bits, a.version)
+    name, exists, others = choose_project(root, base, a.new, a.folder)
+    project_dir = os.path.join(root, name)
+    os.makedirs(project_dir, exist_ok=True)
+    print("Project folder: %s (%s)" % (project_dir, "found" if exists else "created"))
+    if others:
+        print("  note: other folders exist for the same settings (%s); add --folder \"<name>\" to work on "
+              "one of them or --new for another one." % ", ".join(others))
+
     enc_name = "%d bit XOR - Encoder.csv" % a.bits
     map_name = "%d bit XOR - Mapping.csv" % a.bits
-    subdir = PATTERN_SETS[a.patterns]
-    tag = "_" + a.patterns if subdir else ""                 # suffixe des fichiers de sortie
-    xlsx_name = "%d bit XOR - Mapping%s.xlsx" % (a.bits, " (%s)" % a.patterns if subdir else "")
-    xlsx_local = find_local([xlsx_name, xlsx_name.replace(" ", "_")], dirs)
-
-    enc_path = find_file(enc_name, dirs, a.refresh, subdir)
-    map_path = None if xlsx_local else find_file(map_name, dirs, a.refresh, subdir)
-    if not enc_path or not (xlsx_local or map_path):
-        where = ", ".join(os.path.join(d, subdir) if subdir else d for d in dirs)
-        sys.exit("Fichiers introuvables pour %d bits, patterns « %s » (%s / %s) : ni dans %s, ni sur le dépôt "
-                 "GitHub (%s%s).\n%s" % (a.bits, a.patterns, enc_name, map_name, where, REPO_RAW,
-                                         "/" + subdir if subdir else "",
-                                         "Ce jeu de patterns n'existe peut-être pas pour %d bits." % a.bits
-                                         if subdir else
-                                         "Vérifie que les CSV sont bien à la racine du dépôt (branche main) "
-                                         "ou place-les à côté du script."))
+    xlsx_name = "%d bit XOR - Mapping.xlsx" % a.bits
+    enc_path = ensure_data_file(project_dir, enc_name, search_dirs, a.refresh)
+    map_csv = ensure_data_file(project_dir, map_name, search_dirs, a.refresh)
+    if not enc_path or not map_csv:
+        if not exists and not os.listdir(project_dir):
+            os.rmdir(project_dir)                              # do not leave an empty folder behind
+        sys.exit("Could not find %s / %s for %d bits: not in %s and not in the GitHub repository (%s).\n"
+                 "Check that the CSV files are at the root of the repository (branch main) or put them "
+                 "next to the script." % (enc_name, map_name, a.bits, ", ".join(search_dirs), REPO_RAW))
 
     encoder = read_encoder(enc_path, a.bits)
-    if subdir == "no-adjacent":
-        clash = [(encoder[i][0], encoder[i + 1][0]) for i in range(len(encoder) - 1)
-                 if encoder[i][1] & encoder[i + 1][1]]
-        if clash:
-            print("  ! %d paire(s) de patterns consécutifs ont un 1 dans la même colonne (coffres %s)"
-                  % (len(clash), ", ".join("%d/%d" % c for c in clash[:5])))
-    if xlsx_local:
-        mapping = mapping_from_rows(read_xlsx_first_sheet(xlsx_local))
-        map_label = os.path.basename(xlsx_local)
-    else:
-        mapping = read_mapping(map_path)
-        map_label = os.path.basename(map_path)
-    print("%d bits : %d coffres (%s), %d items (%s)"
-          % (a.bits, len(encoder), os.path.basename(enc_path), len(mapping), map_label))
+    # Patterns must never have two 1s in the same column on two consecutive rows.
+    clash = [(encoder[i][0], encoder[i + 1][0]) for i in range(len(encoder) - 1)
+             if encoder[i][1] & encoder[i + 1][1]]
+    if clash:
+        print("  ! %d pair(s) of consecutive patterns have a 1 in the same column (chests %s)"
+              % (len(clash), ", ".join("%d/%d" % c for c in clash[:5])))
 
     loaded = {}
 
-    def load_items():
+    def load_items(fatal=True):
         if "v" not in loaded:
             try:
-                loaded["v"] = get_item_stacks(MINECRAFT_VERSION, dirs, a.refresh)
+                loaded["v"] = get_item_stacks(MINECRAFT_VERSION, search_dirs, a.refresh)
             except (RuntimeError, ValueError, KeyError) as exc:
-                sys.exit("Erreur de récupération des items : %s" % exc)
-            print("Minecraft Java %s : %d items connus" % (MINECRAFT_VERSION, len(loaded["v"][0])))
+                if fatal:
+                    sys.exit("Could not get the item list: %s" % exc)
+                print("  ! could not get the item list: %s" % exc)
+                return None
+            print("Minecraft Java %s: %d known items" % (MINECRAFT_VERSION, len(loaded["v"][0])))
         return loaded["v"]
 
-    if xlsx_local and a.xlsx:
-        stacks, _ = load_items()
-        ids = sorted((n[len("minecraft:"):] if n.startswith("minecraft:") else n, sz)
-                     for n, sz in stacks.items())
-        old_rows = read_xlsx_first_sheet(xlsx_local)
-        backup = xlsx_local[:-5] + " (sauvegarde).xlsx"
-        shutil.copyfile(xlsx_local, backup)
-        write_mapping_xlsx(xlsx_local, old_rows, ids, MINECRAFT_VERSION)
-        print("  %s reconstruit (liste d'items %s, choix conservés) ; ancienne version : %s"
-              % (map_label, MINECRAFT_VERSION, os.path.basename(backup)))
-    elif xlsx_local and a.refresh:
-        print("  %s existe déjà : conservé tel quel (--xlsx le reconstruit en gardant tes choix)." % map_label)
+    # ---- editable workbook (created once, never overwritten) -----------------------------
+    xlsx_path = os.path.join(project_dir, xlsx_name)
+    workbook_created = False
+    if not os.path.isfile(xlsx_path):
+        items = load_items(fatal=False)
+        if items:
+            n_cols, entries = entries_from_csv(map_csv, a.bits)
+            ids = sorted((n[len("minecraft:"):] if n.startswith("minecraft:") else n, sz)
+                         for n, sz in items[0].items())
+            write_mapping_xlsx(xlsx_path, entries, n_cols, ids, MINECRAFT_VERSION)
+            workbook_created = True
+            print("  Created: %s" % xlsx_name)
+            print("  -> open it (Excel, LibreOffice, Google Sheets), pick an item ID from the drop-down list in")
+            print("     column A for each row (its code stays visible in column B), save it as .xlsx, then run")
+            print("     the same command again: the schematic is regenerated from your choices.")
+    elif a.refresh:
+        print("  %s already exists: kept as is." % xlsx_name)
 
-    xlsx_created = None
-    if not xlsx_local and (a.xlsx or a.refresh or map_path.startswith(CACHE_DIR)):
-        stacks, _ = load_items()
-        ids = sorted((n[len("minecraft:"):] if n.startswith("minecraft:") else n, sz) for n, sz in stacks.items())
-        with open(map_path, newline="", encoding="utf-8-sig") as f:
-            csv_rows = list(csv.reader(f))
-        xlsx_created = os.path.join(os.getcwd(), xlsx_name)
-        write_mapping_xlsx(xlsx_created, csv_rows, ids, MINECRAFT_VERSION)
-        print("  Créé : %s" % xlsx_created)
-        print("  -> ouvre-le (Excel, LibreOffice, Google Sheets), choisis un ID d'item dans le menu déroulant "
-              "de la colonne A pour chaque code,")
-        print("     enregistre en .xlsx puis relance cette commande : il sera lu en priorité.")
+    if os.path.isfile(xlsx_path):
+        mapping = mapping_from_rows(read_xlsx_first_sheet(xlsx_path))
+        map_label = xlsx_name
+    else:
+        mapping = read_mapping(map_csv)
+        map_label = os.path.basename(map_csv)
+    print("%d bits: %d chests (%s), %d items (%s)"
+          % (a.bits, len(encoder), os.path.basename(enc_path), len(mapping), map_label))
 
     seen = {}
     for label, _ in mapping:
@@ -979,10 +1038,10 @@ def main():
             seen[label.lower()] = seen.get(label.lower(), 0) + 1
     dups = sorted(k for k, n in seen.items() if n > 1)
     if dups:
-        print("  ! item(s) choisi(s) plusieurs fois : %s%s" % (", ".join(dups[:8]), " ..." if len(dups) > 8 else ""))
+        print("  ! item(s) chosen more than once: %s%s" % (", ".join(dups[:8]), " ..." if len(dups) > 8 else ""))
 
-    # Les tailles de stack ne sont chargées que si le Mapping contient de vrais items ;
-    # tant que ce sont des nombres (placeholders = pierre, stack 64), aucune donnée n'est requise.
+    # Stack sizes are only needed when the Mapping contains real items (or a custom junk item);
+    # while the codes are still numbers (placeholders = junk item, stack 64) no data is required.
     junk = a.junk.strip().lower()
     junk = junk if ":" in junk else "minecraft:" + junk
     item_stacks, data_version = {JUNK_ITEM: 64}, None
@@ -996,59 +1055,58 @@ def main():
             data_version = None
     if data_version is None:
         data_version = DEFAULT_DATA_VERSION
-        print("  ! DataVersion de %s inconnue : valeur de secours %d utilisée." % (MINECRAFT_VERSION, data_version))
+        print("  ! DataVersion of %s unknown: using the fallback value %d." % (MINECRAFT_VERSION, data_version))
 
-    # Le format des items (Count/count, nom personnalisé) doit correspondre à la DataVersion ÉCRITE
-    # dans le fichier (utile si la DataVersion de secours est utilisée).
+    # The item format (Count/count, custom name) must match the DataVersion WRITTEN in the file
+    # (this matters when the fallback DataVersion is used).
     LEGACY_ITEMS = data_version < 3837                     # 1.20.5 = 3837
     NAME_FORMAT = "legacy" if LEGACY_ITEMS else "json" if data_version < 4325 else "nbt"   # 1.21.5 = 4325
     if not a.junk_name:
-        clash = sorted({"minecraft:" + l.lower() if ":" not in l else l.lower()
-                        for l, _ in mapping if not l.lstrip("-").isdigit()} & {junk})
-        if clash:
-            print("  ! ATTENTION : %s est à la fois un vrai item du mapping et l'item poubelle SANS nom : "
-                  "impossible de les distinguer dans les coffres (il serait présent dans tous les coffres).\n"
-                  "    -> garde un nom pour l'item poubelle (--junk-name dummies) ou choisis un autre --junk."
-                  % clash[0])
+        clash_items = sorted({"minecraft:" + l.lower() if ":" not in l else l.lower()
+                              for l, _ in mapping if not l.lstrip("-").isdigit()} & {junk})
+        if clash_items:
+            print("  ! WARNING: %s is both a real mapping item and the UNNAMED junk item: they cannot be "
+                  "told apart in the chests (it would be in every chest).\n"
+                  "    -> keep a name for the junk item (--junk-name dummies) or choose another --junk."
+                  % clash_items[0])
     reg, report, st = build_encoder(a.bits, encoder, mapping, item_stacks, junk, not a.no_junk)
     if st["unknown"]:
-        sys.exit("Impossible de garantir le signal : tailles de stack inconnues pour %s. "
-                 "Ajoute-les dans EXTRA_STACK_SIZES (1, 16 ou 64) en haut du script, puis relance."
+        sys.exit("Cannot guarantee the signal: unknown stack sizes for %s. "
+                 "Add them to EXTRA_STACK_SIZES (1, 16 or 64) at the top of the script, then run again."
                  % ", ".join(sorted(st["unknown"])))
     orphans = verify_double_chests(reg)
     if orphans:
-        sys.exit("Doubles coffres non fusionnés aux positions %s." % orphans[:5])
+        sys.exit("Double chests are not merged at positions %s." % orphans[:5])
 
-    path = "%d_bit_XOR%s.litematic" % (a.bits, tag)
-    write_litematic(path, reg, "xor_litematic.py",
-                    "Observers (Z) + double coffres au-dessus, comparateur = %d" % SIGNAL, data_version)
+    out_path = os.path.join(project_dir, name + ".litematic")
+    write_litematic(out_path, reg, "xor_litematic_versioned.py",
+                    "Observers (Z) + double chests above them, comparator = %d" % SIGNAL, data_version)
     sx, sy, sz = reg.size()
-    print("[XOR encoder] %s  (%d x %d x %d)" % (path, sx, sy, sz))
+    print("[XOR encoder] %s  (%d x %d x %d)" % (out_path, sx, sy, sz))
 
     full = sum(1 for r in report if r[2] == CHEST_SLOTS)
     if a.no_junk:
-        print("  un slot par item et par coffre, slots restants vides (--no-junk)")
+        print("  one slot per item and per chest, remaining slots left empty (--no-junk)")
     else:
-        print("  un slot par item et par coffre, slots restants remplis avec %s%s : %d/%d coffres à 54 slots"
-              % (junk, " renommé « %s »" % JUNK_NAME if JUNK_NAME else "", full, len(report)))
+        print("  one slot per item and per chest, remaining slots filled with %s%s: %d/%d chests with 54 slots"
+              % (junk, ' renamed "%s"' % JUNK_NAME if JUNK_NAME else "", full, len(report)))
     strict = sum(1 for r in report if r[4] == "strict")
-    print("  coffres signal %d ET -1 item => %d : %d/%d" % (SIGNAL, SIGNAL - 1, strict, len(report)))
+    print("  chests with signal %d AND removing 1 item => %d: %d/%d" % (SIGNAL, SIGNAL - 1, strict, len(report)))
     for c, n_items, n_slots, added, mode, real, rem_ok, n_ns in report:
         if not a.no_junk and n_slots < CHEST_SLOTS:
-            print("  ! coffre %d : %d/%d slots occupés (%d items, %d non empilables)"
+            print("  ! chest %d: %d/%d slots occupied (%d items, %d non-stackable)"
                   % (c, n_slots, CHEST_SLOTS, n_items, n_ns))
         if mode == "relaxed":
-            print("  ~ coffre %d : signal %d OK, mais retirer 1 item ne fait pas toujours tomber à %d"
+            print("  ~ chest %d: signal %d OK, but removing 1 item does not always drop it to %d"
                   % (c, real, SIGNAL - 1))
         elif mode == "fail" or real != SIGNAL:
-            print("  ! coffre %d : signal %d au lieu de %d (%d items non empilables)"
+            print("  ! chest %d: signal %d instead of %d (%d non-stackable items)"
                   % (c, real, SIGNAL, n_ns))
     if st["placeholders"]:
-        print("  ! %d entrées item_id sont encore des nombres : remplacées par l'item poubelle %s. "
-              "Remplace-les par de vrais IDs%s puis relance."
+        print("  ! %d item_id entries are still numbers: replaced by the junk item %s. "
+              "Replace them with real IDs%s, then run again."
               % (st["placeholders"], junk,
-                 " (menu déroulant du fichier %s)" % os.path.basename(xlsx_created or xlsx_local)
-                 if (xlsx_created or xlsx_local) else ""))
+                 " (drop-down list in %s)" % xlsx_name if os.path.isfile(xlsx_path) else ""))
 
 
 if __name__ == "__main__":
