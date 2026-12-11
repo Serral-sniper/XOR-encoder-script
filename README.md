@@ -7,6 +7,7 @@ Standard-library Python 3.8+ only, no dependency.
 ## Quick start
 
 ```
+If you just want to use the script, just download xor_litematic_versionned.py
 python xor_litematic_versioned.py 8 --version 1.21.8
 ```
 
